@@ -59,3 +59,14 @@ test("npm and Codex beside the runner's Node: links elsewhere, scripts on Window
   assert.deepEqual(runOnNode('C:\\n\\npm-cli.js', ['ci'], 'C:\\n\\node.exe'), ['C:\\n\\node.exe', ['C:\\n\\npm-cli.js', 'ci']]);
   assert.deepEqual(runOnNode('/opt/node/bin/npm', ['ci']), ['/opt/node/bin/npm', ['ci']]);
 });
+
+test("a child gets a Node that still exists after brew upgrade deletes the runner's own", async () => {
+  const { liveNode } = await import('../../src/platform.ts');
+  const old = '/opt/homebrew/Cellar/node/26.13.1/bin/node';
+  const has = (...ps: string[]) => (p: string) => ps.includes(p);
+  assert.equal(liveNode(old, has(old)), old);
+  assert.equal(liveNode(old, has('/opt/homebrew/opt/node/bin/node')), '/opt/homebrew/opt/node/bin/node');
+  assert.equal(liveNode('/usr/local/Cellar/node@22/22.1.0/bin/node', has('/usr/local/opt/node@22/bin/node')), '/usr/local/opt/node@22/bin/node');
+  assert.equal(liveNode(old, has()), 'node');
+  assert.equal(liveNode('/gone/bin/node', has()), 'node');
+});

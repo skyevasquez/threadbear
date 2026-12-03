@@ -21,7 +21,7 @@ import type { RestartResult } from './restart.ts';
 import { atomicWriteFileSync, readJsonSync } from './fsutil.ts';
 import { APP_STAGED_REASON, launcherKey, RUNS_NODE_REASON, stagedAppPath } from './reinstall.ts';
 import { inBackground } from './background.ts';
-import { IS_WINDOWS } from './platform.ts';
+import { IS_WINDOWS, liveNode } from './platform.ts';
 import type { UpdateFailure } from './fix-update.ts';
 import { machineTrouble } from './machine-trouble.ts';
 import { cleanGitError, followOrigin as fetchAndFollowOrigin, oldestMissingAt, type OriginResult } from './follow-origin.ts';
@@ -593,7 +593,7 @@ export function runBackendDeploy(repoDir: string, runnerDir: string, home: strin
       return;
     }
     // Background priority (background.ts): it builds the backend from main.
-    const child = spawn(...inBackground(process.execPath, [script, '--home', home, '--repo', repoDir, '--commit', commit]), { cwd: repoDir, env, stdio: ['ignore', fd, fd] });
+    const child = spawn(...inBackground(liveNode(), [script, '--home', home, '--repo', repoDir, '--commit', commit]), { cwd: repoDir, env, stdio: ['ignore', fd, fd] });
     fs.closeSync(fd);
     child.on('error', (e) => resolve({ ok: false, error: e.message }));
     child.on('close', (code, signal) => {
@@ -627,7 +627,7 @@ export function runDeploy(runnerDir: string, home: string, logFile: string, foll
       return;
     }
     // Background priority (background.ts): the release build is npm ci and tsc.
-    const child = spawn(...inBackground(process.execPath, [path.join(runnerDir, 'scripts', 'deploy.mjs'), '--no-restart', '--home', home, '--follow', follow, ...(opts.skipChecks ? ['--skip-checks'] : [])]), {
+    const child = spawn(...inBackground(liveNode(), [path.join(runnerDir, 'scripts', 'deploy.mjs'), '--no-restart', '--home', home, '--follow', follow, ...(opts.skipChecks ? ['--skip-checks'] : [])]), {
       cwd: runnerDir,
       env,
       stdio: ['ignore', fd, fd],

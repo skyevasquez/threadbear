@@ -194,3 +194,18 @@ export function onPath(name: string, pathEnv: string, platform: NodeJS.Platform 
   }
   return undefined;
 }
+
+// A Node to start a child on. process.execPath is Node's real path, and for
+// Homebrew's that's a Cellar folder `brew upgrade` deletes while this runner
+// keeps running from it (on 3 Dec every backend deploy then failed with
+// `nice: .../Cellar/node/26.13.1/bin/node: No such file or directory`).
+// Then Homebrew's opt/ link for the same formula, else whatever `node` PATH finds.
+export function liveNode(execPath: string = process.execPath, exists: (p: string) => boolean = fs.existsSync): string {
+  if (exists(execPath)) return execPath;
+  const m = /^(.*)\/Cellar\/([^/]+)\/[^/]+\/bin\/([^/]+)$/.exec(execPath);
+  if (m) {
+    const opt = `${m[1]}/opt/${m[2]}/bin/${m[3]}`;
+    if (exists(opt)) return opt;
+  }
+  return 'node';
+}
