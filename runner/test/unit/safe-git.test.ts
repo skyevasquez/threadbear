@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { claudeCommands } from '../../src/claude-trust.ts';
 import { trackedNodeModules } from '../../src/tracked-packages.ts';
 import { git as worktreeGit } from '../../src/worktrees.ts';
@@ -320,10 +320,6 @@ test('settings tools write go through; ones that could run a program or redirect
   }
 });
 
-// GitButler keeps its project's target in the repo's config
-// (gitbutler.project.targetref, targetcommitid, portedmeta). Git never reads
-// that section, so it runs nothing; refusing it stopped every git step in a
-// GitButler repo.
 test("GitButler's own settings go through, unless one names a program", () => {
   const local = (key: string, value = 'x') => ({ scope: 'local', key, value });
   for (const key of ['gitbutler.project.targetref', 'gitbutler.project.targetcommitid', 'gitbutler.project.portedmeta']) {
