@@ -88,7 +88,18 @@ function canonicalPath(named: string): string {
 }
 // A thread inherits the installed release's bin directory. Probing every
 // PATH entry must not probe that release or accidentally invoke its tb.
-process.env.PATH = (process.env.PATH ?? '').split(path.delimiter).filter((p) => !p || (!forbidden(path.resolve(p)) && !forbidden(canonicalPath(path.resolve(p))))).join(path.delimiter);
+// Nor a folder whose CLI link leads into an account folder: Codex's
+// standalone install links ~/.local/bin/codex into ~/.codex (2 Dec), so a
+// test looking up codex there reached the real login (macOS's case-blind
+// names make Codex the same link).
+const linksIntoAccount = (dir: string) => ['claude', 'codex', 'opencode', 'cursor-agent'].some((name) => {
+  try {
+    return forbidden(resolve(path.join(dir, name)));
+  } catch {
+    return false;
+  }
+});
+process.env.PATH = (process.env.PATH ?? '').split(path.delimiter).filter((p) => !p || (!forbidden(path.resolve(p)) && !forbidden(canonicalPath(path.resolve(p))) && !linksIntoAccount(path.resolve(p)))).join(path.delimiter);
 
 // readlink and lstat read a link itself, not where it points, so only its
 // folder is resolved. A process lookup readlinks /proc/<pid>/fd/*, and the
