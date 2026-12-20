@@ -45,6 +45,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { atomicWriteFileSync, readJsonSync } from './fsutil.ts';
+import { mailPins } from './mail-pins.ts';
 import type { Logger } from './log.ts';
 import { MAX_MEMORY_FILE } from './memory-sync.ts';
 import { MAX_RULES_BODY, ruleTopicBlocks, type MemoryVault, type VaultBriefOpts } from './memory-vault.ts';
@@ -55,7 +56,7 @@ export const RULE_TOPICS = 'global/rules';
 export const RULE_TOPICS_FOLDER = 'rule-topics';
 export const VAULT_RULES_FILE = 'vault-rules.json';
 export const VAULT_RULES_KEPT = 'vault-rules-kept';
-export const VAULT_RULES_TICK_MS = 60_000;
+const VAULT_RULES_TICK_MS = 60_000;
 // A rule topic's file name, as the vault's path rule takes it: one approved
 // before 1 Dec 2026 may have capitals or dots (new ones are lowercase slugs,
 // memory-vault.ts RULE_TOPIC_SLUG).
@@ -75,15 +76,21 @@ function isTopic(rel: string): boolean {
   return rel.startsWith(`${RULE_TOPICS}/`);
 }
 
-// It tells agents how to add a rule, as they read it first. Still starting
-// "Written by Threadbear", so GENERATED reads a file with any earlier line as
-// written, and it's written again with this one rather than proposed.
+// It tells agents how to add or change a rule, as they read it first: an
+// agent that edits the file instead leaves a proposal with no card, for
+// Librarian alone. Still starting "Written by Threadbear", so GENERATED reads
+// a file with any earlier line as written, and it's written again with this
+// one rather than proposed.
 export function generatedLine(rel: string): string {
-  return `<!-- Written by Threadbear from its memory vault's ${rel}. To add a rule, use the propose_rule tool. An edit here becomes a proposal to approve in Threadbear, and this file goes back to the approved rules. -->`;
+  return `<!-- Written by Threadbear from its memory vault's ${rel}. To add, change or remove a rule, use the propose_rule tool. An edit here becomes a proposal to approve in Threadbear, and this file goes back to the approved rules. -->`;
 }
-// The line before 1 Dec 2026: a file it wrote with it is still its own.
-function earlierLine(rel: string): string {
-  return `<!-- Written by Threadbear from its memory vault's ${rel}. An edit here becomes a proposal to approve in Threadbear, and this file goes back to the approved rules. -->`;
+// The lines before: 1 Dec 2026's, and 18 Dec 2026's (when propose_rule could
+// only add). A file written with either is still its own.
+function earlierLines(rel: string): string[] {
+  return [
+    `<!-- Written by Threadbear from its memory vault's ${rel}. An edit here becomes a proposal to approve in Threadbear, and this file goes back to the approved rules. -->`,
+    `<!-- Written by Threadbear from its memory vault's ${rel}. To add a rule, use the propose_rule tool. An edit here becomes a proposal to approve in Threadbear, and this file goes back to the approved rules. -->`,
+  ];
 }
 
 export function renderRules(rel: string, body: string, line = generatedLine(rel)): string {
@@ -93,7 +100,7 @@ export function renderRules(rel: string, body: string, line = generatedLine(rel)
 
 // Whether `text` is `body` as this wrote it, with today's first line or an earlier one.
 function renderedFrom(rel: string, body: string, text: string): boolean {
-  return text === renderRules(rel, body) || text === renderRules(rel, body, earlierLine(rel));
+  return text === renderRules(rel, body) || earlierLines(rel).some((line) => text === renderRules(rel, body, line));
 }
 
 export function stripGenerated(rel: string, text: string): string {
@@ -197,7 +204,7 @@ export function nativeRules(provider: string, o: NativeRulesOpts, rules: string 
  * (renderFullRules), if that text is exactly the full rules for this vault's
  * RULES.md and those topics; else undefined.
  */
-export function parseFullRules(text: string, rules: string): RuleTopic[] | undefined {
+function parseFullRules(text: string, rules: string): RuleTopic[] | undefined {
   const core = renderRules(RULES_PATH, rules);
   if (text === core) return [];
   const head = `${core.trimEnd()}\n\n`;
@@ -236,7 +243,7 @@ export function inlinesRuleTopics(provider: string): boolean {
 export type RuleTopic = { title: string; body: string };
 
 /** Every approved rule topic in a vault, verified (healed), by name: where no VaultRules here can say. */
-export function vaultRuleTopics(vault: Pick<MemoryVault, 'dir' | 'heal'>): RuleTopic[] {
+function vaultRuleTopics(vault: Pick<MemoryVault, 'dir' | 'heal'>): RuleTopic[] {
   const out: RuleTopic[] = [];
   for (const name of topicNames(path.join(vault.dir, ...RULE_TOPICS.split('/'))).sort()) {
     const body = vault.heal(`${RULE_TOPICS}/${name}`);
@@ -444,7 +451,17 @@ export function moveAside(src: string, dest: string, rename: (from: string, to: 
 
 // The same file under another name: on a disk that ignores case,
 // typescript.md and TypeScript.md are one.
-function sameFile(a: fs.Stats | undefined, b: fs.Stats | undefined): boolean {
+// Exact ids: Windows file ids are 64-bit, and as numbers two files made one
+// after the other can round to the same one.
+function fileId(p: string): fs.BigIntStats | undefined {
+  try {
+    return fs.lstatSync(p, { bigint: true });
+  } catch {
+    return undefined;
+  }
+}
+
+function sameFile(a: fs.BigIntStats | undefined, b: fs.BigIntStats | undefined): boolean {
   return Boolean(a && b && a.ino === b.ino && a.dev === b.dev);
 }
 
@@ -808,11 +825,11 @@ export class VaultRules {
       // approved topic: moved aside, a topic's text proposed.
       this.guard('rule-topics', () => {
         if (!lstatOr(dir)) return;
-        const ours = [...approved.keys()].map((n) => lstatOr(path.join(dir, n)));
+        const ours = [...approved.keys()].map((n) => fileId(path.join(dir, n)));
         for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
           if (approved.has(e.name) || (e.isFile() && !e.name.endsWith('.md'))) continue;
           // An approved topic under another case of its name (a disk that ignores case): the same file.
-          if (e.isFile() && ours.some((o) => sameFile(o, lstatOr(path.join(dir, e.name))))) continue;
+          if (e.isFile() && ours.some((o) => sameFile(o, fileId(path.join(dir, e.name))))) continue;
           this.guard(`${RULE_TOPICS}/${e.name}`, () => this.evict(dir, e.name, pass, true, approved));
         }
       });
@@ -999,6 +1016,8 @@ export class VaultRules {
     if (!same(seen, look(entry))) return;
     if (keep && !keep()) return;
     atomicWriteFileSync(dest, want, mode);
+    // The email watcher may read it as standing decisions: its own write.
+    mailPins()?.vouch(dest, want);
     this.record(rel, body, sha256(want), realOr(dest));
     pass.wrote.push(entry);
   }
@@ -1008,17 +1027,23 @@ export class VaultRules {
     if (!this.parentsReal(entry)) return;
     const prev = this.state.written[rel]!;
     const seen = look(entry);
+    // Where it really is, for the email watcher, which may read it as
+    // standing decisions: the removal is the vault's own (mail-pins.ts).
+    const real = realOr(entry);
     if (seen.state !== 'missing' && seen.link) {
       fs.unlinkSync(entry);
+      mailPins()?.vouch(real, null);
       pass.removed.push(entry);
     } else if (seen.state === 'text' || seen.state === 'big') {
       if (seen.state === 'text' && seen.hash !== prev.hash && !this.propose(rel, entry, seen.text, '', pass)) return;
       if (!same(seen, look(entry))) return;
       if (seen.state === 'big' && !this.keep(rel, entry, { file: seen.real }, pass, `was over ${MAX_MEMORY_FILE} bytes`)) return;
       fs.rmSync(entry, { force: true });
+      mailPins()?.vouch(real, null);
       pass.removed.push(entry);
     } else if (seen.state === 'odd') {
       if (!this.keep(rel, entry, { file: entry }, pass, 'was not a text file it could read')) return;
+      mailPins()?.vouch(real, null);
       pass.removed.push(entry);
     }
     this.forget(() => {

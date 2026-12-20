@@ -66,9 +66,8 @@ tinker-desk '~/.local/bin/desk "<cmd>"'`), removed after. How: features/README.m
   `git worktree add`) and gives it back with `--give-back <dir>` once landed. In a shared
   checkout, stage your own paths by name, never `git add -A`.
 - Land through `tb land` in your worktree (`runner/bin/tb` if `tb` isn't found), in the
-  background with a 2-hour timeout (7200000 ms: a landing waiting in the queue outlasts
-  30 minutes). Never push main or merge by hand. If it refuses,
-  it says what to fix (docs/thread-worktrees.md).
+  background with a 7200000 ms timeout (the queue outlasts 30 minutes). Never push
+  main (git refuses) or merge by hand. Refusals say what to fix (docs/thread-worktrees.md).
 - On Mike's Hetzner Cloud runner git may push only `cloud/**` branches: push your work as
   `cloud/<topic>` and say so. Landing happens from the main Mac.
 - The live runner and installed apps follow main by themselves. After landing an app
@@ -117,8 +116,8 @@ tinker-desk '~/.local/bin/desk "<cmd>"'`), removed after. How: features/README.m
 - A branch from before a format commit (`.git-blame-ignore-revs`) lands across it by
   itself; on a real conflict, `scripts/replay-over-format.sh`.
 - TypeScript: a promise is awaited, ends in `.catch`, or is marked `void` only when its
-  failure truly doesn't matter. Don't hand-edit `eslint-suppressions.json`: `npx eslint
-  <files> --suppress-rule <rule>` adds, `--prune-suppressions` removes.
+  failure truly doesn't matter. Don't hand-edit `eslint-suppressions.json` (lint fails
+  wrong counts): `npx eslint <file> --suppress-rule <rule>` adds, `--prune-suppressions` removes.
 - When Mike asks for a button or panel for a project, write a `.threadbear/patches/*.ts`
   patch (docs/protocol/patches.md, "Patches") with Edit or Write, not the shell, so it's trusted.
 
@@ -128,6 +127,8 @@ tinker-desk '~/.local/bin/desk "<cmd>"'`), removed after. How: features/README.m
   result at once (optimistic, rolled back with the error if refused) or a spinner that
   takes no more clicks until it lands. Never an idle-looking button clicked twice.
 - Every control gets a tooltip, through the tip helper (`tips_source.rs` checks it).
+- Picking a model, or a provider to run one, opens the one model picker (`PickerHost`
+  in `composer_chips.rs`), never a menu of models or providers of its own.
 - UI copy: plain words, no eyebrow or kicker labels, no em dashes.
 - A menu that picks one of several things with a default (a machine, a link's action,
   the browser) also sets the default from that same menu and marks it with a star.
@@ -135,6 +136,11 @@ tinker-desk '~/.local/bin/desk "<cmd>"'`), removed after. How: features/README.m
   busy; try it with a temporary sleep after the click (docs/gpui-port.md, "Animations").
 - Screenshots: the app window only (by window id), deleted when done unless for a PR;
   dark mode for anything others see unless Mike asks (`--appearance dark`, `--dark`).
+- Cross-platform UI snapshot cache: `.stories/` in the main checkout holds dark and light
+  screenshots of core screens across Mac, iPhone, Android, and Web (refreshed nightly when
+  a platform's folder changes). Run `node scripts/stories/capture.mjs --status` (works from
+  worktrees too) to check freshness and get shot paths before editing or comparing UI across
+  platforms (`shared/stories/README.md`).
 - A UI idea that moves or is felt (an animation, a drag, a gesture): mock it and show Mike
   a short clip in motion before building it (show_options for several), not words.
 - Building a design Mike picked: before landing, put a shot of the build beside the

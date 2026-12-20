@@ -19,7 +19,7 @@ import { docBytes, isThreadId, mayTouch, ownThreadOnly } from './runnerAccess';
 import { queued, request as requestMachine } from './machines';
 import { requestStateFrom } from './requestStates';
 import { steppingFor } from './stepping';
-import { messageButton, usagePool } from './schema';
+import { messageButton, noteCard, usagePool } from './schema';
 import { deleteIfUnused, MAX_COMMAND_FILES, MAX_RUNNER_UPLOAD_BYTES, storageInUse } from './sync';
 import { UPLOAD_CLAIM_MS, newClaim } from './uploads';
 
@@ -54,11 +54,14 @@ const relayRow = v.object({
   // Why the runner sent its own message (API 98), so another Mac heads its
   // note as that runner's own Mac does.
   wakeReason: v.optional(v.string()),
+  // What a note's pill shows (API 149). The desktop reads it from the
+  // words itself; passed on whole for any other reader.
+  noteCard: v.optional(noteCard),
   at: v.string(),
 });
 
 type Button = { id: string; title: string; kind: 'start' | 'send'; target?: string; pressedThreadId?: string; failed?: string };
-type Row = { seq: number; role: 'user' | 'assistant' | 'tool' | 'note'; text: string; origin?: string; toolKind?: string; summary?: boolean; plan?: boolean; planDecision?: 'go' | 'revise'; turn?: string; wokeBy?: { kind: string; description: string }[]; buttons?: Button[]; pictures?: number; answers?: { action: string; answer: string }[]; wakeReason?: string; at: string };
+type Row = { seq: number; role: 'user' | 'assistant' | 'tool' | 'note'; text: string; origin?: string; toolKind?: string; summary?: boolean; plan?: boolean; planDecision?: 'go' | 'revise'; turn?: string; wokeBy?: { kind: string; description: string }[]; buttons?: Button[]; pictures?: number; answers?: { action: string; answer: string }[]; wakeReason?: string; noteCard?: Doc<'messages'>['noteCard']; at: string };
 function toRow(m: Row): Row {
   return {
     seq: m.seq,
@@ -78,6 +81,7 @@ function toRow(m: Row): Row {
     ...(m.role === 'user' && Number.isSafeInteger(m.pictures) && m.pictures! >= 1 && m.pictures! <= 999 ? { pictures: m.pictures } : {}),
     ...(m.role === 'user' && m.answers?.length ? { answers: m.answers } : {}),
     ...(m.role === 'user' && m.origin === 'runner' && m.wakeReason ? { wakeReason: m.wakeReason } : {}),
+    ...(m.role === 'note' && m.noteCard ? { noteCard: m.noteCard } : {}),
     at: m.at,
   };
 }
@@ -202,6 +206,42 @@ export const picturesAtSeqs = query({
   },
 });
 
+// A review id and its opaque still/media source (runner/src/phone-reviews.ts).
+const REVIEW_ID = /^[a-zA-Z0-9-]{1,200}$/;
+const REVIEW_SRC = /^review:[a-zA-Z0-9-]{1,200}:[a-f0-9]{64}$/;
+
+/**
+ * Another runner's design review stills, clips, sounds and HTML files (API 131),
+ * uploaded to replyImages when that runner answered a `designReviews` command.
+ */
+export const reviewImages = query({
+  args: { key: v.string(), threadId: v.string(), sources: v.array(v.string()) },
+  returns: v.array(
+    v.object({
+      seq: v.number(),
+      src: v.string(),
+      url: v.string(),
+      mediaType: v.string(),
+      width: v.optional(v.number()),
+      height: v.optional(v.number()),
+    }),
+  ),
+  handler: async (ctx, { key, threadId, sources }) => {
+    await runnerAuth(ctx, key, 'reviewImages');
+    if (sources.length > 80 || sources.some((src) => !REVIEW_SRC.test(src))) {
+      throw new ConvexError({ kind: 'badArgs', message: 'Invalid review pictures.' });
+    }
+    const out = [];
+    for (const src of new Set(sources)) {
+      const img = await ctx.db.query('replyImages').withIndex('by_thread_src', (q) => q.eq('threadId', threadId).eq('src', src)).order('desc').first();
+      if (!img) continue;
+      const url = await ctx.storage.getUrl(img.storageId);
+      if (url) out.push({ seq: img.seq, src, url, mediaType: img.mediaType, ...(img.width ? { width: img.width } : {}), ...(img.height ? { height: img.height } : {}) });
+    }
+    return out;
+  },
+});
+
 /** One thread's row (its state, open approval and card), live while it's open. Null once it's gone. */
 export const remoteThread = query({
   args: { key: v.string(), threadId: v.string() },
@@ -222,10 +262,12 @@ export const remoteThread = query({
 // The modes a new thread can start on (runner/src/protocol.ts, PERMISSION_MODES).
 const PERMISSION_MODES = ['full', 'ask', 'auto', 'plan'] as const;
 // The effort levels a thread update may set (runner/src/protocol.ts, EFFORT_LEVELS).
-const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const;
+const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'] as const;
 // press and slashCommands (API 68): a reply button and the slash command
 // list, as the phone sends them (phone.ts press, slashCommands).
-const KINDS = ['send', 'respond', 'update', 'create', 'interrupt', 'call', 'share', 'press', 'slashCommands'] as const;
+// designReviews and respondReview (API 131): design reviews on another runner
+// from the desktop app, in the same shape as phone.ts.
+const KINDS = ['send', 'respond', 'update', 'create', 'interrupt', 'call', 'share', 'press', 'slashCommands', 'designReviews', 'respondReview'] as const;
 type Kind = (typeof KINDS)[number];
 // Methods a `call` may run on the other runner, and nothing else: answers
 // with no file contents or tool output in them (step 4 brings those, scrubbed).
@@ -285,6 +327,31 @@ export function commandArgs(kind: Kind, raw: unknown): Record<string, unknown> {
     case 'send':
       if (str(a.text) === undefined) throw bad('a send needs text');
       out = pick(a, ['text', 'answers']);
+      // An agent on the main Mac sent it (its send_message, API 134): that
+      // runner takes it as not Mike's, no further than the ceiling its
+      // sender reaches, and held back if its sender is by outside content
+      // (runner/src/rpc-gate.ts sets all three). Never with answers to a
+      // card, which only his apps send. His own message carries none of them.
+      if (a.by === 'agent') {
+        out = { text: a.text, by: 'agent' };
+        if (a.ceiling !== undefined) {
+          if (!PERMISSION_MODES.includes(a.ceiling as never)) throw bad(`ceiling must be one of ${PERMISSION_MODES.join(', ')}`);
+          out.ceiling = a.ceiling;
+        }
+        if (typeof a.outside === 'string' && a.outside) out.outside = a.outside.slice(0, 40);
+      }
+      // A note from the main Mac's own tools (origin "runner", API 138): that
+      // runner takes it as its own note, with why it woke the thread, not as
+      // Mike's words. Never with answers to a card.
+      if (a.by === 'runner') {
+        out = { text: a.text, by: 'runner' };
+        if (typeof a.wakeReason === 'string' && a.wakeReason) out.wakeReason = a.wakeReason.slice(0, 200);
+        if (a.ceiling !== undefined) {
+          if (!PERMISSION_MODES.includes(a.ceiling as never)) throw bad(`ceiling must be one of ${PERMISSION_MODES.join(', ')}`);
+          out.ceiling = a.ceiling;
+        }
+        if (typeof a.outside === 'string' && a.outside) out.outside = a.outside.slice(0, 40);
+      }
       break;
     case 'respond':
       if (!str(a.approvalId) || !['allow', 'allowAlways', 'deny', 'answered'].includes(String(a.decision))) throw bad('a respond needs approvalId and decision');
@@ -325,9 +392,14 @@ export function commandArgs(kind: Kind, raw: unknown): Record<string, unknown> {
       if (Object.keys(out).length !== 1) throw bad('an update changes one thing');
       // How it went, with an archive (API 42), as phone:update takes it.
       if (out.archive === true && ['worked', 'didntWork', 'notNeeded'].includes(String(a.verdict))) out.verdict = a.verdict;
+      // And Quiet inbox's "Should've shown me" with an unarchive (API 156).
+      if (out.unarchive === true && a.verdict === 'shouldHaveShown') out.verdict = a.verdict;
       // An agent on the main Mac archived it (its threadbear tools), so that
       // runner says "archived by an agent", not by Mike.
       if (a.by === 'agent') out.by = 'agent';
+      // Why, for the note an archive or unarchive leaves there: which thread
+      // did it and its reason (update_thread, 19 Dec 2026).
+      if ((out.archive === true || out.unarchive === true) && typeof a.why === 'string' && a.why.trim()) out.why = a.why.trim().slice(0, 300);
       break;
     case 'create':
       // Pictures alone will do (API 63), as a new thread from this Mac's own composer.
@@ -346,6 +418,21 @@ export function commandArgs(kind: Kind, raw: unknown): Record<string, unknown> {
         if (a.plan !== true || a.permissionMode !== 'ask') throw bad('plan: true goes with permissionMode "ask"');
         out.plan = true;
       }
+      // An agent's thread on the main Mac asked for it, not Mike (API 136):
+      // `starter` is that thread, so that runner records the new one as
+      // started by a thread. One that names nobody is refused: it would
+      // start as his own.
+      if (a.by === 'agent') {
+        if (typeof a.starter !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(a.starter)) throw bad("an agent's new thread names the thread that asked for it");
+        out.by = 'agent';
+        out.starter = a.starter;
+        // Its replies come back to that thread (API 138, the main Mac's
+        // far-reports): that runner puts it away once it's finished.
+        if (a.passedBack === true) out.passedBack = true;
+      }
+      // The thread on the main Mac that asked for it is held back by outside
+      // content (API 135): that runner starts this one held back too.
+      if (typeof a.outside === 'string' && a.outside) out.outside = a.outside.slice(0, 40);
       break;
     case 'interrupt':
       out = a.by === 'agent' ? { by: 'agent' } : {};
@@ -401,6 +488,51 @@ export function commandArgs(kind: Kind, raw: unknown): Record<string, unknown> {
     case 'slashCommands':
       out = {};
       break;
+    case 'designReviews':
+      if (a.reviewId !== undefined && (typeof a.reviewId !== 'string' || !REVIEW_ID.test(a.reviewId))) throw bad('invalid review id');
+      out = typeof a.reviewId === 'string' ? { reviewId: a.reviewId } : {};
+      break;
+    case 'respondReview': {
+      if (typeof a.reviewId !== 'string' || !REVIEW_ID.test(a.reviewId) || typeof a.revision !== 'number' || !Number.isSafeInteger(a.revision) || a.revision < 0) {
+        throw bad('invalid review or revision');
+      }
+      const d = a.draft && typeof a.draft === 'object' && !Array.isArray(a.draft) ? (a.draft as Record<string, unknown>) : null;
+      if (!d || !Array.isArray(d.notes) || d.notes.length > 12) throw bad('invalid review draft');
+      const notes = d.notes.map((n: unknown) => {
+        const row = n && typeof n === 'object' && !Array.isArray(n) ? (n as Record<string, unknown>) : null;
+        if (!row || typeof row.id !== 'string' || row.id.length > 200 || typeof row.text !== 'string' || row.text.length > 4000) {
+          throw bad('invalid review note');
+        }
+        return { id: row.id, text: row.text };
+      });
+      const draft: Record<string, unknown> = { notes };
+      if (d.pickedId !== undefined) {
+        if (typeof d.pickedId !== 'string' || d.pickedId.length > 200) throw bad('invalid review pick');
+        draft.pickedId = d.pickedId;
+      }
+      if (d.pickedIds !== undefined) {
+        if (!Array.isArray(d.pickedIds) || d.pickedIds.length > 12 || d.pickedIds.some((id) => typeof id !== 'string' || id.length > 200)) {
+          throw bad('invalid review picks');
+        }
+        draft.pickedIds = d.pickedIds;
+      }
+      if (d.reply !== undefined) {
+        if (typeof d.reply !== 'string' || d.reply.length > 8000) throw bad('review reply is too long');
+        draft.reply = d.reply;
+      }
+      if (d.none !== undefined) {
+        if (typeof d.none !== 'boolean') throw bad('invalid review none');
+        if (d.none) draft.none = true;
+      }
+      if (d.replyImages !== undefined) {
+        if (!Array.isArray(d.replyImages) || d.replyImages.length > MAX_COMMAND_FILES || d.replyImages.some((i) => typeof i !== 'number' || !Number.isSafeInteger(i) || i < 0 || i >= MAX_COMMAND_FILES)) {
+          throw bad('invalid review reply images');
+        }
+        if (d.replyImages.length) draft.replyImages = d.replyImages;
+      }
+      out = { reviewId: a.reviewId, revision: a.revision, draft };
+      break;
+    }
   }
   if (docBytes(out) > ARGS_MAX_BYTES) throw bad('too long');
   return out;
@@ -433,8 +565,15 @@ export const queueCommand = mutation({
       // A box runs its one thread: a new one on a virtual runner is boxes:startThread's.
       throw new ConvexError({ kind: 'badArgs', message: "That runner is one thread's box on a virtual runner: it takes no new threads." });
     }
-    const images = kind === 'send' || kind === 'create' ? await commandPictures(ctx, (args as { images?: unknown } | null)?.images) : [];
-    const commandId = await queued(ctx, { runnerId, ...(threadId !== undefined ? { threadId } : {}), kind, args: { ...commandArgs(kind, args), ...(images.length ? { images } : {}), from: 'mac' }, createdAt: Date.now() });
+    const images = kind === 'send' || kind === 'create' || kind === 'respondReview' ? await commandPictures(ctx, (args as { images?: unknown } | null)?.images) : [];
+    const checkedArgs = commandArgs(kind, args);
+    if (kind === 'respondReview') {
+      const replyImages = (checkedArgs.draft as { replyImages?: number[] } | undefined)?.replyImages;
+      if (replyImages?.some((idx) => idx >= images.length)) {
+        throw new ConvexError({ kind: 'badArgs', message: 'invalid review reply images' });
+      }
+    }
+    const commandId = await queued(ctx, { runnerId, ...(threadId !== undefined ? { threadId } : {}), kind, args: { ...checkedArgs, ...(images.length ? { images } : {}), from: 'mac' }, createdAt: Date.now() });
     // On their way, so nothing deletes them before that runner has fetched
     // them; sync:finishCommand deletes them once it has (as a phone's photos).
     for (const image of images) await ctx.db.insert('commandFiles', { storageId: image.storageId, commandId });
@@ -646,6 +785,10 @@ const requestFields = {
   effort: v.optional(v.string()),
   permissionMode: v.optional(v.string()),
   why: v.optional(v.string()),
+  // What holds the asking thread back, if outside content does (API 135,
+  // runner/src/runner/outside.ts): said by its runner, and the thread the
+  // main Mac starts for it starts held back too.
+  outside: v.optional(v.string()),
 };
 
 const requestOut = v.object({
@@ -684,6 +827,7 @@ export const fileRequest = mutation({
     for (const f of ['title', 'cwd', 'model', 'effort', 'permissionMode', 'why'] as const) {
       if (request[f] !== undefined && docBytes(request[f]) > REQUEST_FIELD_MAX) throw bad(`${f} is too long`);
     }
+    if (request.outside !== undefined && (!request.outside || request.outside.length > 40)) throw bad('outside is a short source name');
     if (!target.trim() || docBytes(target) > 128) throw bad('name the runner to start it on');
     if (!isThreadId(threadId)) throw bad("that isn't a thread id");
     // Asked from one of its own threads, so the card and its answer are its own.

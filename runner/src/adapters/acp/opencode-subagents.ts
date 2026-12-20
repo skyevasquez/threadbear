@@ -11,7 +11,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { openSqlite, type DatabaseSync } from '../../sqlite.ts';
 import { isEffortLevel, type EffortLevel, type EventBody, type SubagentStatus, type ToolKind } from '../../protocol.ts';
 import { firstLineSafely } from '../../safe-cut.ts';
 import { displayPath, truncateInput } from '../../tools.ts';
@@ -156,6 +156,31 @@ function firstNonEmptyLine(text: string): string | undefined {
   return undefined;
 }
 
+// Whether an OpenCode session's loop still runs, from its session_v2 row
+// alone (time_busy after time_idle): what a settling wake asks (adapter.ts
+// ownTurnBusy), so a light read, not the sub-agent probe's history scan.
+// 'unsure': the database was locked, or the row can't be read.
+export function opencodeSessionBusy(id: string, dbPath = defaultOpencodeDb()): boolean | 'unsure' | undefined {
+  if (!id || !isRegularFile(dbPath)) return undefined;
+  let db: DatabaseSync;
+  try {
+    db = openSqlite(dbPath, { readOnly: true, timeout: 50 });
+  } catch (err) {
+    return isBusySqliteError(err) ? 'unsure' : undefined;
+  }
+  try {
+    if (!hasTables(db, ['session_v2'])) return undefined;
+    const row = db.prepare('SELECT time_busy, time_idle FROM session_v2 WHERE id = ?').get(id) as { time_busy?: unknown; time_idle?: unknown } | undefined;
+    const timeBusy = optNum(row?.time_busy);
+    if (timeBusy === undefined) return undefined;
+    return !isOpencodeSubagentIdle({ timeBusy, timeIdle: optNum(row?.time_idle) });
+  } catch (err) {
+    return isBusySqliteError(err) ? 'unsure' : undefined;
+  } finally {
+    db.close();
+  }
+}
+
 export function probeOpencodeSubagents(ids: string[], dbPath = defaultOpencodeDb()): OpencodeSubagentProbe {
   const unique = [...new Set(ids.filter((id) => typeof id === 'string' && id.trim().length > 0))];
   const sessions = new Map<string, OpencodeSubagentSnapshot>();
@@ -164,7 +189,7 @@ export function probeOpencodeSubagents(ids: string[], dbPath = defaultOpencodeDb
   let db: DatabaseSync;
   try {
     // Short timeout on background poll so a SQLite checkpoint never stalls the runner loop.
-    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 50 });
+    db = openSqlite(dbPath, { readOnly: true, timeout: 50 });
   } catch (err) {
     return { available: false, ...(isBusySqliteError(err) ? { transient: true } : {}), sessions };
   }
@@ -527,7 +552,7 @@ export function readOpencodeSubagentTranscript(
   if (!parentSessionId || !subagentId || !isRegularFile(dbPath)) return null;
   let db: DatabaseSync;
   try {
-    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 250 });
+    db = openSqlite(dbPath, { readOnly: true, timeout: 250 });
   } catch {
     return null;
   }
@@ -559,7 +584,7 @@ export class OpencodeSubagentTranscripts {
 
   read(dbPath: string, parentSessionId: string, subagentId: string, ctx: NormalizerContext): SubagentRead | null {
     if (!parentSessionId || !subagentId || !isRegularFile(dbPath)) return null;
-    const db = new DatabaseSync(dbPath, { readOnly: true, timeout: 250 });
+    const db = openSqlite(dbPath, { readOnly: true, timeout: 250 });
     try {
       db.exec('BEGIN');
       if (!hasTables(db, ['session_v2', 'session_message', 'session_part'])) return null;

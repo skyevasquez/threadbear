@@ -42,7 +42,7 @@ const fold = (p: string) => (FOLD ? p.toLowerCase() : p);
 
 // At most this many tracked files under node_modules are followed, and
 // submodules this deep; a repo that commits more can't be checked.
-export const MAX_TRACKED_PACKAGE_FILES = 100;
+const MAX_TRACKED_PACKAGE_FILES = 100;
 const MAX_SUBMODULE_DEPTH = 8;
 const MAX_SUBMODULES = 50;
 
@@ -235,15 +235,6 @@ export function packageFiles(root: string, limit: number): { files: string[] } |
     }
   }
   return { files };
-}
-
-// The checkout a patch file is in, as patch trust finds it: the nearest
-// folder up with a .git, else its own folder.
-export function repoTopOf(file: string): string {
-  for (let d = path.dirname(file); ; d = path.dirname(d)) {
-    if (fs.existsSync(path.join(d, '.git'))) return d;
-    if (path.dirname(d) === d) return path.dirname(file);
-  }
 }
 
 function inside(p: string, dir: string): boolean {

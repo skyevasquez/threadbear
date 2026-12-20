@@ -236,7 +236,14 @@ kit draws every menu's rows itself (their height, padding and gaps, the tick
 in the icon's place) and nothing outside the crate reaches them, and every
 dropdown, context menu and the sidebar's menus go through it. Its first commit
 is the crate as published, so `git log -p desktop/vendor` is the whole fork;
-a gpui-kit bump copies the new version in and puts that back.
+a gpui-kit bump copies the new version in and puts that back. Its dialog
+also listens for modifier changes across the whole popup so New task can
+show shortcuts when the Close button has focus.
+
+The components crate also exposes `DiffFile::unified_lines` and
+`Diff::search_match` for the file pane. Only the kit knows which display
+bytes a source line occupies after expanding tabs, and paints the inline
+spans. The pane uses those same lines to search and reveal matches.
 
 `desktop/vendor/gpui-base` keeps the input, text and test-support fixes listed
 in `desktop/Cargo.toml`. `desktop/vendor/gpui-pre` is GPUI 0.3.11 with file
@@ -362,8 +369,8 @@ Decided: **A, the daily driver first.**
 ## Rollout
 
 1. **An experiment, on only for Mike** (AGENTS.md, "Experiments"). The app
-   installs beside the Swift one, as `~/Applications/Threadbear GPUI.app` with
-   its own bundle id, and connects to the same runner. Nobody else builds or
+   installs beside the Swift one, as `~/Applications/Threadbear GPUI.app` (it
+   took the plain name, `Threadbear.app`, on 11 Dec 2026) with its own bundle id, and connects to the same runner. Nobody else builds or
    gets it. `hello.experiments` tells it what's on.
 2. **Mike's daily app on the Mac.** It uses the same data folder and runner.
    Settings in UserDefaults (dock layout, zoom, appearance) get imported once.
@@ -494,15 +501,12 @@ for real browsing. I'd skip it: two engines means two sandboxes to prove.
 
 ### Keeping Chromium current
 
-Checked on 24 Nov 2026 against [Spotify's CEF index](https://cef-builds.spotifycdn.com/index.json),
+Checked on 7 Dec 2026 against [Spotify's CEF index](https://cef-builds.spotifycdn.com/index.json),
 [cef-rs releases](https://crates.io/crates/cef) and
 [Chrome's security releases](https://chromereleases.googleblog.com/search/label/Stable%20updates):
-CEF stable is 158.0.3, Chromium 158.0.8127.18 (20 Nov). The newest
-published Rust bindings are cef/cef-dll-sys 156.7.0+156.0.31 (19 Nov), so
-Threadbear uses that exact CEF build, 156.0.31 with Chromium
-156.0.8078.100 (18 Nov), up from 156.0.26 (Chromium 156.0.8078.88). The
-bindings' C API didn't change (the generated loader came out the same).
-No cef-rs bindings for CEF 157 or 158 were published at this check.
+CEF stable is 158.0.7, Chromium 158.0.8127.108, and the newest published Rust
+bindings, cef/cef-dll-sys 158.1.0+158.0.7, bind it, so Threadbear uses that
+exact CEF build (3 Dec), up from 158.0.6 (Chromium 158.0.8127.89).
 
 The installed Mac runner checks the CDN index once a day while a web runtime
 is installed, starting a minute after launch. CEF-only patches count too;
@@ -534,11 +538,23 @@ On Tinker Desk run the core tests and build the automation app, then run
 `desktop/scripts/remote.sh tinker-desk --desk -- <command>` for the windowed
 specs; Rust builds stay on check hosts. Update this checked-date note.
 
+Mike's copy does this by itself: a daily schedule in his Threadbear starts
+a thread in this repo when `runner/scripts/web-runtime-bump-due.mjs`, its
+check, prints. That reads the live runner's saved check (above), so it
+fires once per new version cef-rs binds, with no network of its own, and
+the thread follows these steps and lands with `tb land`. The Updates
+warning only shows if that hasn't landed two weeks after stable moved.
+
+Once the installed app runs a release with a new pin on a Mac that had the
+runtime (another build's folder with its `installed.json`), it downloads
+the new build by itself rather than ask again (`had_other_build`), and the
+app update after that takes it into the bundle (`wants_runtime_in_bundle`).
+
 ### How A is built (11 Nov)
 
 - **Where it comes from.** Threadbear has no place of its own to publish the
   runtime yet, so the app downloads CEF's official minimal build from
-  Spotify's CDN (cef-builds.spotifycdn.com), pinned to 156.0.31, the build
+  Spotify's CDN (cef-builds.spotifycdn.com), pinned to 158.0.7, the build
   the `cef` crate's bindings were made from. It's held to the size and the
   SHA-1 Spotify publishes for it and a SHA-256 worked out from that same
   file, all before anything is unpacked (`desktop/core/src/web_runtime.rs`).

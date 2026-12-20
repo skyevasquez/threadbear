@@ -67,8 +67,11 @@ object LabReviewText {
         val who = if (r.independent) "Reviewed by $name" else "Reviewed by a fresh $name session"
         val rounds = if (r.rounds > 1) ", ${r.rounds} rounds" else ""
         val open = r.findings.count { it.outcome == null || it.outcome == "left" }
+        if (r.unstructured == true) {
+            if (r.findings.isEmpty()) return "Not reviewed · No verdict received"
+            return "Review incomplete · Missing verdict" + if (open > 0) " · $open open" else ""
+        }
         val result = when {
-            r.unstructured == true -> "see its reply"
             r.unchecked == true -> "last fixes not re-reviewed"
             r.passed -> if (r.findings.isEmpty()) "nothing found" else "passed"
             open > 0 -> "$open open"
@@ -77,12 +80,13 @@ object LabReviewText {
         return "$who$rounds: $result"
     }
 
-    enum class Outcome(val words: String) { FIXED("Fixed"), DISPUTED("Disputed"), LEFT("Left for you"), NONE("No answer") }
+    enum class Outcome(val words: String) { FIXED("Fixed"), DISPUTED("Disputed"), LEFT("Left for you"), PARKED("Set aside"), NONE("No answer") }
 
     fun outcome(f: PhoneReviewFinding): Outcome = when (f.outcome) {
         "fixed" -> Outcome.FIXED
         "disputed" -> Outcome.DISPUTED
         "left" -> Outcome.LEFT
+        "parked" -> Outcome.PARKED
         else -> Outcome.NONE
     }
 

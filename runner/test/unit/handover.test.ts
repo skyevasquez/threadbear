@@ -9,7 +9,7 @@ import { openCardEvents, phoneCommands, primaryRemote, runnerAlive, ThreadRouter
 import { handoverResumes, Restarter, restartPath, type RestartFile } from '../../src/restart.ts';
 import type { PersistedEvent } from '../../src/protocol.ts';
 import { FakeAccounts, FakeAdapter, makeHarness, testConfig, tick, type Harness } from '../helpers/fakes.ts';
-import { Runner, SAVE_RETRY_MS, type Notification } from '../../src/runner.ts';
+import { Runner, SAVE_RETRY_MS, type Notification, type ThreadActivity } from '../../src/runner.ts';
 import { ThreadStore } from '../../src/store.ts';
 import { FakeClock } from '../../src/clock.ts';
 import { nullLogger } from '../../src/log.ts';
@@ -121,6 +121,75 @@ test('a message queued during the turn moves across with the thread and starts o
   b.runner.adopt(t.id);
   assert.deepEqual(b.adapter.last.sent, [{ id: queued.turnId, text: 'next thing', images: [] }]);
   assert.equal(b.runner.get(t.id).status, 'starting');
+});
+
+// A thread waiting on another for something in particular (end_turn's waitFor
+// `until`) that ends its turn on the draining runner, while the one it waits
+// on is already on the new runner and says it has before the waiter comes
+// across: that thread's look came without the wait, so coming across asks
+// for one (Gemini's review, 3 Dec 2026). Without it, it slept to its time.
+test('a waiter that comes across after the thread it waits on said it has asks for a look at that thread', async () => {
+  const h = makeHarness();
+  const target = create(h, 'Measure the Convex I/O saving').thread;
+  h.adapter.last.init();
+  h.adapter.last.result('completed');
+  const waiter = create(h, 'Write the plan once the I/O numbers are in').thread;
+  const s = h.adapter.last;
+  s.init();
+  const handed: string[] = [];
+  await h.runner.beginDrain([waiter.id], { onHandedOver: (id) => handed.push(id), backgroundMs: 30 * MIN });
+  const b = primary(h, [waiter.id]);
+  const looks: ThreadActivity[] = [];
+  b.runner.onThreadActivity((a) => {
+    if (a.kind === 'waited-on') looks.push(a);
+  });
+  const until = 'it reports the I/O saving';
+  s.out({ kind: 'event', event: { type: 'tool.call', itemId: 'e1', name: 'mcp__threadbear__end_turn', kind: 'mcp', title: 'end_turn', input: { needs: 'nothing', waitFor: [{ thread: target.id, until }] } } });
+  s.text('m1', 'Waiting on it.');
+  s.result('completed');
+  await tick();
+  assert.deepEqual(handed, [waiter.id]);
+  // Over on the new runner, the thread it waits on reports.
+  b.runner.send(target.id, 'measure it');
+  b.adapter.last.text('t1', 'Saved 4.1 MB.');
+  b.adapter.last.result('completed');
+  looks.length = 0;
+  b.runner.adopt(waiter.id);
+  assert.equal(b.runner.get(waiter.id).waitingOn?.[0]?.until, until, 'still waiting as it comes across');
+  assert.deepEqual(looks, [{ kind: 'waited-on', threadId: target.id }]);
+  assert.equal(b.runner.waitMet(waiter.id, target.id, 'It posted the saving', until), true);
+});
+
+// And the other way round: the thread waited on reports on the draining
+// runner, whose librarian has stopped, and comes across to the waiter.
+test('a thread that comes across after saying what one here waits for asks for a look at itself', async () => {
+  const h = makeHarness();
+  const target = create(h, 'Measure the Convex I/O saving').thread;
+  const t = h.adapter.last;
+  t.init();
+  const handed: string[] = [];
+  await h.runner.beginDrain([target.id], { onHandedOver: (id) => handed.push(id), backgroundMs: 30 * MIN });
+  const b = primary(h, [target.id]);
+  const looks: ThreadActivity[] = [];
+  b.runner.onThreadActivity((a) => {
+    if (a.kind === 'waited-on') looks.push(a);
+  });
+  const waiter = b.runner.create({ text: 'Write the plan once the I/O numbers are in', accountId: 'claude-3' }).thread;
+  const w = b.adapter.last;
+  w.init();
+  const until = 'it reports the I/O saving';
+  w.out({ kind: 'event', event: { type: 'tool.call', itemId: 'e1', name: 'mcp__threadbear__end_turn', kind: 'mcp', title: 'end_turn', input: { needs: 'nothing', waitFor: [{ thread: target.id, until }] } } });
+  w.text('m1', 'Waiting on it.');
+  w.result('completed');
+  await tick();
+  assert.equal(b.runner.get(waiter.id).waitingOn?.[0]?.until, until, 'waiting on it over there');
+  t.text('t1', 'Saved 4.1 MB.');
+  t.result('completed');
+  await tick();
+  assert.deepEqual(handed, [target.id]);
+  looks.length = 0;
+  b.runner.adopt(target.id);
+  assert.deepEqual(looks, [{ kind: 'waited-on', threadId: target.id }]);
 });
 
 // Resumes for threads a draining runner still has (restart.ts, "deferred").
@@ -1131,6 +1200,9 @@ test("the phone's commands reach a thread a draining runner still has", async ()
   assert.deepEqual(sent[7][1], { threadId: busy.id, reviewId: 'review-id', revision: 2, draft: { pickedId: 'A', notes: {} } });
   assert.deepEqual(sent[0][1], { threadId: busy.id, text: 'from my phone', origin: 'phone' });
   assert.ok((sent[1][1].seq as number) >= Number.MAX_SAFE_INTEGER, 'seen up to whatever it has');
+  // The main Mac's tool note keeps why it woke the thread (reviews, 13 Dec 2026).
+  await host.send(busy.id, 'CI is red', [], { origin: 'runner', wakeReason: 'CI failed', ceiling: 'ask' });
+  assert.deepEqual(sent.pop()![1], { threadId: busy.id, text: 'CI is red', origin: 'runner', wakeReason: 'CI failed', ceiling: 'ask' });
   // The primary's own threads are done here.
   await host.update({ threadId: idle.id, title: 'Renamed' });
   assert.equal(b.runner.get(idle.id).title, 'Renamed');
@@ -1196,101 +1268,6 @@ test('connectDrain authenticates a drain server and rejects a primary', async (t
   } finally {
     client.close();
   }
-});
-
-test('a draining runner settles coordinator waits without withholding transcript events', async (t) => {
-  const { connectDrain, Peers, writeDrainInfo } = await import('../../src/handover.ts');
-  const { RpcServer } = await import('../../src/rpc.ts');
-  const h = makeHarness();
-  const waiting = create(h, 'Check CI').thread;
-  const waitingSession = h.adapter.last;
-  waitingSession.init();
-  const reporting = create(h, 'Report progress').thread;
-  const reportingSession = h.adapter.last;
-  reportingSession.init();
-  const keeps = [waiting.id, reporting.id];
-  await h.runner.beginDrain(keeps, { onHandedOver: () => {}, ready: () => false });
-  const server = new RpcServer({ host: '127.0.0.1', port: 0, token: 'tok', runner: h.runner, log: nullLogger, onlyOwn: true,
-    methods: { 'drain.hello': () => ({ threads: keeps }) } });
-  const { port } = await server.listen();
-  t.after(() => server.close());
-  writeDrainInfo(h.home, { pid: 424222, port, version: 'old', since: new Date().toISOString(), threads: keeps, auth: 'challenge' });
-  const legacy = await connectDrain(port, 'tok');
-  t.after(() => legacy.close());
-  await legacy.call('drain.hello', {});
-  for (const threadId of keeps) await legacy.call('threads.subscribe', { threadId });
-  const oldWire: Array<{ method: string; params: Record<string, unknown> }> = [];
-  legacy.onNotification((method, params) => oldWire.push({ method, params }));
-
-  const incoming = await connectDrain(port, 'tok');
-  const published: Notification[] = [];
-  const reports: string[] = [];
-  const peers = new Peers({ home: h.home, token: 'tok', log: nullLogger, alive: () => true, connect: async () => incoming,
-    runner: { adopt: () => undefined, publish: (n) => {
-      published.push(n);
-      if (n.method === 'thread.event' && n.params.event.type === 'turn.completed' && !n.projectWaitPending) reports.push(n.params.threadId);
-    }, waitedOnDeleted: () => {} }, sweep: async () => {},
-    projectWaitReport: (thread) => reports.push(thread.id) });
-  t.after(() => peers.close());
-  assert.deepEqual([...(await peers.connectAll())], keeps);
-  peers.startAdopting();
-
-  function finish(session: typeof waitingSession, waitForRuns: true | string[]) {
-    session.out({ kind: 'event', event: { type: 'tool.call', itemId: 'end', name: 'mcp__threadbear__end_turn', kind: 'mcp', title: 'end_turn', input: { needs: 'nothing', waitForRuns } } });
-    session.out({ kind: 'event', event: { type: 'tool.result', itemId: 'end', ok: true, text: 'Noted: this thread is done. Now write your reply.', truncated: false, images: [] } });
-    session.result('completed');
-  }
-  finish(waitingSession, ['https://github.com/shop/stock/actions/runs/42']);
-  finish(reportingSession, true);
-  // Responses on the same sockets come after their streamed notifications.
-  await Promise.all([legacy.call('threads.list', {}), incoming.call('threads.list', {})]);
-  assert.equal(h.runner.get(waiting.id).awaitingRuns, true);
-  assert.deepEqual(reports, [reporting.id], 'only an actual explicit wait is withheld');
-  assert.deepEqual(published.flatMap((n) => n.method === 'thread.event' && n.params.event.type === 'turn.completed' ? [{ threadId: n.params.threadId, pending: n.projectWaitPending }] : []),
-    keeps.map((threadId) => ({ threadId, pending: true })));
-  assert.deepEqual(oldWire.flatMap((n) => n.method === 'thread.event' && (n.params.event as PersistedEvent).type === 'turn.completed' ? [n.params.threadId] : []), keeps);
-  assert.ok(oldWire.every((n) => n.method !== 'drain.projectWait' && !Object.hasOwn(n.params, 'projectWaitPending')));
-  assert.ok(keeps.every((id) => h.events(id).filter((e) => e.type === 'turn.completed').length === 1));
-});
-
-test('a peer that moves or loses a thread before the wait result reports its completion once', async (t) => {
-  const { Peers, writeDrainInfo } = await import('../../src/handover.ts');
-  const h = makeHarness();
-  const keeps = ['adopted', 'lost', 'legacy'];
-  writeDrainInfo(h.home, { pid: 424223, port: 1, version: 'old', since: new Date().toISOString(), threads: keeps });
-  const closed = Promise.withResolvers<{ code: number; reason: string }>();
-  const disconnect = () => closed.resolve({ code: 1000, reason: '' });
-  let notify!: (m: string, p: unknown) => void;
-  const client: PeerClient = {
-    call: async <T>(method: string) => (method === 'drain.hello' ? { threads: keeps } : method === 'threads.list' ? { threads: keeps.map((id) => ({ id })) } : {}) as T,
-    onNotification: (fn) => ((notify = fn), () => {}),
-    waitClosed: () => closed.promise,
-    close: disconnect,
-  };
-  const reports: string[] = [];
-  const published: Notification[] = [];
-  let alive = true;
-  const peers = new Peers({ home: h.home, token: 'tok', log: nullLogger, alive: () => alive, connect: async () => client,
-    runner: { adopt: () => undefined, publish: (n) => published.push(n), waitedOnDeleted: () => {} }, sweep: async () => {},
-    projectWaitReport: (thread, turnId) => reports.push(`${thread.id}/${turnId}`) });
-  t.after(() => peers.close());
-  await peers.connectAll();
-
-  const completed = { type: 'turn.completed', outcome: 'completed', turnId: 'finished' };
-  notify('thread.event', { threadId: 'legacy', event: completed });
-  assert.deepEqual(published.at(-1), { method: 'thread.event', params: { threadId: 'legacy', event: completed } });
-  for (const threadId of ['adopted', 'lost']) notify('thread.event', { threadId, event: completed, projectWaitPending: true });
-  assert.deepEqual(reports, []);
-  notify('drain.projectWait', { threadId: 'adopted', turnId: 'different', waiting: true });
-  notify('drain.handedOver', { threadId: 'adopted' });
-  notify('drain.projectWait', { threadId: 'adopted', turnId: 'finished', waiting: false });
-  assert.deepEqual(reports, [], 'the coordinator may not be loaded while the primary connects');
-  peers.startAdopting();
-  assert.deepEqual(reports, ['adopted/finished']);
-  alive = false;
-  disconnect();
-  await tick();
-  assert.deepEqual(reports, ['adopted/finished', 'lost/finished']);
 });
 
 test('lsof is looked for only where a Mac and Linux keep it', async () => {
@@ -1544,28 +1521,6 @@ test('Peers: a runner that goes while startup waits on another, and startup then
   for (let i = 0; i < 20; i++) await tick();
   peers.startAdopting();
   assert.deepEqual(adopted, []);
-});
-
-test('Peers: an aborted startup does not report an unresolved wait from an earlier peer', async () => {
-  const { writeDrainInfo, Peers } = await import('../../src/handover.ts');
-  const h = makeHarness();
-  for (const port of [1, 2]) {
-    writeDrainInfo(h.home, { pid: 424280 + port, port, version: 'old', since: new Date().toISOString(), threads: [`t-${port}`] });
-  }
-  let notify: (m: string, p: unknown) => void = () => {};
-  const peer = fakePeer({ threads: ['t-1'], notify: (fn) => { notify = fn; } });
-  const reports: string[] = [];
-  const peers = new Peers({ home: h.home, token: 't', log: nullLogger, alive: () => true, identified: () => true, connectWaitMs: 200,
-    runner: { adopt: () => undefined, publish: () => {}, waitedOnDeleted: () => {} }, sweep: async () => {},
-    projectWaitReport: (thread) => reports.push(thread.id),
-    connect: async (port) => {
-      if (port === 1) return peer.client as unknown as PeerClient;
-      notify('thread.event', { threadId: 't-1', event: { type: 'turn.completed', outcome: 'completed', turnId: 't1' }, projectWaitPending: true });
-      throw new Error('no answer');
-    } });
-  await assert.rejects(peers.connectAll(), /still alive/);
-  peers.startAdopting();
-  assert.deepEqual(reports, []);
 });
 
 test('Peers: a thread handed over during the setup of the attempt that works is kept for adopt, not loaded by start', async () => {
@@ -2206,6 +2161,54 @@ test('handing back a failed start reopens the normal decline on the asking runne
   assert.equal(h.runner.confirmRequestStart(t.id, approvalId, 'claim-a', true), true);
   h.runner.respondApproval({ threadId: t.id, approvalId, decision: 'deny' });
   assert.equal((await card).status, 'declined');
+});
+
+test('a draining runner that finished with its last word unread is no crash to report, one that left its drain file is', async () => {
+  const { Peers, writeDrainInfo, removeDrainInfo, drainFile } = await import('../../src/handover.ts');
+  type PeerClient = import('../../src/handover.ts').PeerClient;
+  for (const finished of [true, false]) {
+    const h = makeHarness();
+    const pid = finished ? 424280 : 424281;
+    writeDrainInfo(h.home, { pid, port: 1, version: 'old', since: new Date().toISOString(), threads: ['t-last'] });
+    let closed!: () => void;
+    let alive = true;
+    const said: string[] = [];
+    const adopted = Promise.withResolvers<{ crashed?: boolean } | undefined>();
+    const say = (level: string) => (msg: string) => void said.push(`${level}: ${msg}`);
+    const peers = new Peers({
+      home: h.home, token: 't', log: { ...nullLogger, info: say('info'), warn: say('warn'), error: say('error') },
+      goneWaitMs: 15, alive: () => alive, sweep: async () => {},
+      runner: { adopt: (_id, opts) => (adopted.resolve(opts), undefined), publish: () => {}, waitedOnDeleted: () => {} },
+      connect: async () => ({
+        call: async (method: string) => (method === 'drain.hello' ? { threads: ['t-last'] } : method === 'threads.list' ? { threads: [{ id: 't-last', title: 'Last', lastActivityAt: '' }] } : {}),
+        // Its drain.handedOver never arrives: the socket went with it unread.
+        onNotification: () => () => {},
+        waitClosed: () => new Promise<void>((r) => (closed = r)),
+        close: () => {},
+      }) as unknown as PeerClient,
+    });
+    await peers.connectAll();
+    peers.startAdopting();
+    // As main.ts's stop does on the way out of a runner that handed everything over.
+    if (finished) removeDrainInfo(h.home, pid);
+    alive = false;
+    closed();
+    // Taken in as before either way: that ends a turn in flight and leaves a thread at rest alone.
+    assert.deepEqual(await adopted.promise, { crashed: true });
+    const crash = said.filter((l) => /as after a crash/.test(l));
+    const quiet = said.filter((l) => /finished before its last word was read/.test(l));
+    if (finished) {
+      assert.deepEqual(crash, []);
+      assert.equal(quiet.length, 1);
+      assert.match(quiet[0]!, /^info: /);
+    } else {
+      assert.equal(crash.length, 1);
+      assert.match(crash[0]!, /^warn: /);
+      assert.deepEqual(quiet, []);
+    }
+    assert.equal(fs.existsSync(drainFile(h.home, pid)), false);
+    peers.close();
+  }
 });
 
 test('Peers.takeIn escalates SIGTERM to SIGKILL and never adopts while the draining process still lives', async () => {

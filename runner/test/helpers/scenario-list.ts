@@ -7,6 +7,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Play } from './routes.ts';
+import type { LooseEnd } from '../../src/protocol.ts';
 import { makePng } from './png.ts';
 import { tmpDir } from './tmp.ts';
 
@@ -14,7 +15,40 @@ import { tmpDir } from './tmp.ts';
 // on the website and the Mac app as well as taking their pictures.
 export type Scenario = { name: string; play: (p: Play) => void; shows: string[] };
 
+export const OPEN_PR: LooseEnd = {
+  kind: 'unmerged',
+  text: "PR #59 in components-submissions-directory isn't merged",
+  url: 'https://github.com/alex/components-submissions-directory/pull/59',
+  label: 'components-submissions-directory #59',
+  after: "isn't merged",
+};
+
 export const SCENARIOS: Scenario[] = [
+  {
+    name: 'an event watch shows its sleep note even without the desktop controls',
+    shows: ['Waiting for Alex to reply.'],
+    play: p => {
+      p.watchEmail();
+      p.say('Waiting for Alex to reply.');
+      p.endTurn({ needs: 'nothing' });
+    },
+  },
+  {
+    // Each folds to one line until tapped: the schedule's name or the
+    // sending thread, then what the check found or the first sentence.
+    name: "a schedule's check and another thread's note fold to a line",
+    shows: ['Email doorbell', 'The live runner now has the doorbell.', 'Email inbox', 'Nothing here blocks you.'],
+    play: (p) => {
+      p.say('Watching the doorbell.');
+      p.endTurn({ needs: 'nothing' });
+      p.fromSchedule('[Scheduled: "Email doorbell", Every 5 minutes]\n\nCheck the doorbell is live. Then tell the inbox thread.\n\nIts check found this:\n\n```\nThe live runner now has the doorbell.\n```', 'doorbell');
+      p.say('The doorbell is live, and the inbox thread knows.');
+      p.endTurn({ needs: 'nothing' });
+      p.send('[Sent by the agent in the thread "Email inbox" (a5be0d95)]\n\nNothing here blocks you. Two things from this side, as input:\n\n1. One field on the turn.\n2. A sandbox for outside events.');
+      p.say('Noted, nothing to change.');
+      p.endTurn({ needs: 'nothing' });
+    },
+  },
   {
     name: 'a phone message goes before an old pile of reminders',
     shows: ['Park the work now.', 'The work is parked.', 'Latest check-in'],
@@ -56,10 +90,22 @@ export const SCENARIOS: Scenario[] = [
     },
   },
   {
-    name: 'a coordinator turn stopped by a runner update',
+    // Why a turn failed stays on its runner (relay.ts), so the other apps
+    // show only that it failed, as in 'a turn that failed'.
+    name: 'a message typed into a turn the agent stopped responding in is saved',
+    shows: ['Run the build.', 'Also check the logs.', 'Your stopped message and pictures are saved for your next message.', 'The last turn failed'],
+    play: (p) => {
+      p.say('Ready.');
+      p.endTurn({ needs: 'nothing' });
+      p.send('Run the build.');
+      p.send('Also check the logs.');
+      p.stalled('OpenCode stopped responding (20 minutes with no update), so the session was stopped. Send a message to continue.');
+    },
+  },
+  {
+    name: 'a turn stopped by a runner update',
     shows: ['Use the canvas.', 'I saved your choice.'],
     play: async (p) => {
-      p.coordinate('p_canvas');
       p.endTurn({ needs: 'nothing' });
       p.send('Use the canvas.');
       p.say('I saved your choice.');
@@ -67,10 +113,9 @@ export const SCENARIOS: Scenario[] = [
     },
   },
   {
-    name: 'a coordinator asks a new question while a prior decision is still open',
+    name: 'a new question asked while a prior decision is still open',
     shows: ['Which venue should I book?', 'What time works?', 'Town hall', 'Ten'],
     play: (p) => {
-      p.coordinate('p_event');
       const venue = { question: 'Which venue should I book?', options: [{ label: 'Town hall' }, { label: 'Not now' }] };
       p.say('I can book the town hall.');
       p.endTurn({ needs: 'you', asks: [venue] });
@@ -144,6 +189,15 @@ export const SCENARIOS: Scenario[] = [
     },
   },
   {
+    name: 'a rule the agent proposed in place of an old one, as a Replace or Skip ask with the change in parts',
+    shows: ['I proposed the new Slack rule.', 'Replace this rule in your global rules: "- Run slack-read for Slack." with: "- For Slack, use the connector first."', 'Replace', 'Skip'],
+    play: (p) => {
+      p.proposeRule('- For Slack, use the connector first.', ['- Run slack-read for Slack.']);
+      p.say('I proposed the new Slack rule.');
+      p.endTurn({ needs: 'nothing' });
+    },
+  },
+  {
     name: 'two asks, one with a link to look at',
     shows: ['Deploy the fix?', 'See the diff', 'Plug in the phone and say when.'],
     play: (p) => {
@@ -192,6 +246,18 @@ export const SCENARIOS: Scenario[] = [
     },
   },
   {
+    // An open PR it pushed (17 Dec 2026): the Mac draws its label as a chip
+    // opening its url, then its after; the phone, the website and another
+    // Mac show its text, as Convex keeps only that.
+    name: 'a done card with an open PR to merge',
+    shows: ['Opened the PR.', 'Still open', 'components-submissions-directory', "isn't merged"],
+    play: (p) => {
+      p.openPr(OPEN_PR);
+      p.say('Opened the PR.');
+      p.endTurn({ needs: 'nothing' });
+    },
+  },
+  {
     // Review by another lab (runner/lab-review.ts): the turn that answered
     // the reviewer's findings carries the ledger to its done card.
     name: "a done card with another lab's review findings and what was done about each",
@@ -208,6 +274,15 @@ export const SCENARIOS: Scenario[] = [
       });
       p.say('Fixed the refresh bug.');
       p.endTurn({ needs: 'nothing', findings: [{ id: 1, outcome: 'fixed' }, { id: 2, outcome: 'disputed', note: 'It logs a hash.' }] });
+    },
+  },
+  {
+    name: 'a review that finished without a verdict',
+    shows: ['The reviewer gave no verdict.', 'Not reviewed · No verdict received'],
+    play: (p) => {
+      p.reviewed({ reviewer: 'Codex', independent: true, rounds: 1, threadId: 'review-1', passed: false, unstructured: true, findings: [] });
+      p.say('The reviewer gave no verdict.');
+      p.endTurn({ needs: 'nothing' });
     },
   },
   {
@@ -249,6 +324,23 @@ export const SCENARIOS: Scenario[] = [
     },
   },
   {
+    // Careful mode (runner/outside.ts): the notes that an email holds the
+    // thread back and that Alex's message lifted it show everywhere, as they
+    // say why its agent asked before sending.
+    name: 'an email passed to a thread holds it back until Alex writes',
+    shows: ['An email started this', 'I drafted a reply to Peter.', "You've written here"],
+    play: (p) => {
+      p.say('Asked Peter which voting rules he wants.');
+      p.endTurn({ needs: 'nothing' });
+      p.emailPassed('---- Email ----\nFrom: Peter <pb@example.com>\nSubject: Calendar voting\n\nEveryone picks their top three.');
+      p.say('I drafted a reply to Peter.');
+      p.endTurn({ needs: 'nothing' });
+      p.send('Send it');
+      p.say('Sent.');
+      p.endTurn({ needs: 'nothing' });
+    },
+  },
+  {
     name: 'a reply with no card',
     shows: ['Just an answer.'],
     play: (p) => {
@@ -268,6 +360,19 @@ export const SCENARIOS: Scenario[] = [
       p.send("Send it\n\nI edited your draft. Use my version below exactly as it is, not yours:\n\n```email\nHi Geoff,\n\nI don't think it came through. Can you send it again please?\n```");
       p.say('Sent your version.');
       p.endTurn({ needs: 'nothing' });
+    },
+  },
+  {
+    // /council (experiment `council`): the runner writes the answer into
+    // the thread as a reply, in a turn of its own with no CLI, and ends
+    // that turn with a card of its own: what the thread's agent does with
+    // the answer is the user's pick.
+    name: "a council's answer arrives as a reply the runner wrote, with a card under it",
+    shows: ["Council's answer", 'Answer A is the base.', 'Write the plan', 'Test the disputed point'],
+    play: (p) => {
+      p.say('Two ways to do it.');
+      p.endTurn({ needs: 'nothing' });
+      p.councilAnswered('### Decision\nAnswer A is the base.\n\n### Dissent\nB would keep the index on the phone.');
     },
   },
   {

@@ -7,6 +7,87 @@ use serde_json::Value;
 use std::borrow::Borrow;
 use std::collections::HashMap;
 
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct EventSource {
+    pub kind: String,
+    pub label: String,
+    pub url: Option<String>,
+    pub thread_id: Option<String>,
+    pub status: Option<String>,
+    pub checked_at: Option<String>,
+    pub condition: Option<String>,
+    #[serde(default)]
+    pub direct_message: bool,
+}
+
+impl EventSource {
+    pub fn name(&self) -> &'static str {
+        match self.kind.as_str() {
+            "slack" => "Slack",
+            "email" => "Email",
+            "github" => "GitHub",
+            "thread" => "Threadbear",
+            _ => "Event",
+        }
+    }
+
+    pub fn symbol(&self) -> &'static str {
+        match self.kind.as_str() {
+            "slack" => "number",
+            "email" => "envelope",
+            "github" => "arrow.triangle.branch",
+            "thread" => "bubble.left.and.bubble.right",
+            _ => "eye",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct EventWatch {
+    pub id: String,
+    pub title: String,
+    pub until: String,
+    pub since: Option<String>,
+    pub person: Option<String>,
+    pub photo: Option<String>,
+    pub sources: Vec<EventSource>,
+    #[serde(default)]
+    pub stopped: bool,
+    #[serde(default)]
+    pub undo: bool,
+}
+
+impl EventWatch {
+    /// The live watch replaces the runner's plain text fallback on this desktop.
+    pub fn covers_note(&self, note: &str) -> bool {
+        note == "Stopped watching."
+            || note
+                .strip_prefix("Hibernating until the first match for “")
+                .and_then(|s| s.strip_prefix(&self.title))
+                .is_some_and(|tail| tail.starts_with("”, or "))
+    }
+
+    pub fn message_noun(&self) -> &'static str {
+        if self.sources.iter().any(|s| s.direct_message) {
+            "message"
+        } else {
+            "reply"
+        }
+    }
+
+    /// Keep original indices even when the inline sentence groups a person's
+    /// Slack and email together. A click must edit the sources it named.
+    pub fn reply_indices(&self) -> Vec<usize> {
+        self.sources
+            .iter()
+            .enumerate()
+            .filter(|(_, source)| matches!(source.kind.as_str(), "email" | "slack"))
+            .map(|(index, _)| index)
+            .collect()
+    }
+}
+
 pub struct ThreadList {
     pub rows: Vec<ThreadSummary>,
     complete: bool,
@@ -60,6 +141,17 @@ pub struct QuietlyArchived {
     pub why: String,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OutsideMark {
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub source: String,
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub since: String,
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub saved_mode: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadSummary {
@@ -86,6 +178,14 @@ pub struct ThreadSummary {
     pub effort_in_use: Option<String>,
     #[serde(default, deserialize_with = "crate::wire::field")]
     pub permission_mode: String,
+    /// Set while outside content (an email) holds the thread on no more than
+    /// Auto and asks before sending (docs/protocol/outside.md).
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub outside: Option<OutsideMark>,
+    /// Timestamp of the latest outside-content mark on this thread, used to
+    /// scope mid-turn lift confirmations to the hold the user saw.
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub outside_at: Option<String>,
     #[serde(default, deserialize_with = "crate::wire::field")]
     pub context_tokens: Option<i64>,
     #[serde(default, deserialize_with = "crate::wire::field")]
@@ -120,6 +220,8 @@ pub struct ThreadSummary {
     pub snoozed_until_release: Option<bool>,
     #[serde(default, deserialize_with = "crate::wire::field")]
     pub wake_when: Option<Value>,
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub event_watch: Option<EventWatch>,
     #[serde(default, deserialize_with = "crate::wire::optional_list")]
     pub waiting_on: Option<Vec<Value>>,
     /// Hibernating until Mike's app restarts onto the build its turn landed
@@ -139,9 +241,6 @@ pub struct ThreadSummary {
     pub woke: Option<Value>,
     #[serde(default, deserialize_with = "crate::wire::field")]
     pub starred_at: Option<String>,
-    /// A coordinator can arrive from another runner without its local registry.
-    #[serde(default, deserialize_with = "crate::wire::field")]
-    pub coordinator_project_id: Option<String>,
     #[serde(default, deserialize_with = "crate::wire::field")]
     pub archived_at: Option<String>,
     /// The quiet inbox archived it (protocol "Inbox guess"): only while
@@ -271,6 +370,19 @@ pub struct OpenAsk {
     pub reply: Option<String>,
     #[serde(default, deserialize_with = "crate::wire::optional_list")]
     pub links: Option<Vec<Value>>,
+    /// A rule card's change in parts; a one-line preview says its short
+    /// question in place of `action`, which holds the whole rule with
+    /// Markdown's characters escaped.
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub rule: Option<OpenAskRule>,
+}
+
+/// The part of an ask's `rule` a preview needs.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct OpenAskRule {
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub title: String,
 }
 
 /// Puts back the row a failed optimistic change replaced (`before`), but
@@ -325,6 +437,15 @@ pub fn keep_local_marks(new: &mut ThreadSummary, old: Option<&ThreadSummary>) {
 }
 
 impl OpenAsk {
+    /// Its words for a one-line preview: a rule card's short question.
+    pub fn preview_words(&self) -> &str {
+        self.rule
+            .as_ref()
+            .map(|rule| rule.title.as_str())
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or(&self.action)
+    }
+
     /// Where it's to be done, in plain words (`plainWhere`).
     pub fn where_text(&self) -> Option<String> {
         self.place
@@ -357,6 +478,16 @@ pub struct Project {
 }
 
 impl ThreadSummary {
+    pub fn find_local_watch(&self) -> Option<&EventWatch> {
+        self.event_watch
+            .as_ref()
+            .filter(|watch| !watch.sources.is_empty() && !self.is_remote() && !self.is_archived())
+    }
+
+    pub fn hides_done_archive(&self) -> bool {
+        self.find_local_watch().is_some_and(|w| !w.stopped)
+    }
+
     /// While it's on its way to another machine, what its box says in place
     /// of the words ("Moving to bruce…"): anything typed or answered now
     /// could land on the wrong side of the move, so the box and the card
@@ -630,11 +761,6 @@ impl ThreadSummary {
     pub fn is_archived(&self) -> bool {
         self.archived_at.is_some()
     }
-    pub fn is_coordinator(&self) -> bool {
-        self.coordinator_project_id
-            .as_deref()
-            .is_some_and(|id| !id.trim().is_empty())
-    }
     pub fn is_starred(&self) -> bool {
         self.starred_at.is_some()
     }
@@ -696,21 +822,30 @@ pub struct BackgroundTask {
 }
 
 /// How the Inbox section is ordered, from the sort menu on its heading
-/// (Swift `InboxOrder`). Newest and oldest ignore urgency.
+/// (Swift `InboxOrder`). Newest and oldest ignore urgency. Priority goes by
+/// each thread's linked task (inbox_priority.rs), and is only offered with
+/// the Tasks page on: without tasks it's Needs you first.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum InboxOrder {
     #[default]
     NeedsYou,
+    Priority,
     Newest,
     Oldest,
 }
 
 impl InboxOrder {
-    pub const ALL: [InboxOrder; 3] = [InboxOrder::NeedsYou, InboxOrder::Newest, InboxOrder::Oldest];
+    pub const ALL: [InboxOrder; 4] = [
+        InboxOrder::NeedsYou,
+        InboxOrder::Priority,
+        InboxOrder::Newest,
+        InboxOrder::Oldest,
+    ];
 
     pub fn title(self) -> &'static str {
         match self {
             InboxOrder::NeedsYou => "Needs you first",
+            InboxOrder::Priority => "Priority first",
             InboxOrder::Newest => "Newest first",
             InboxOrder::Oldest => "Oldest first",
         }
@@ -720,6 +855,7 @@ impl InboxOrder {
     pub fn name(self) -> &'static str {
         match self {
             InboxOrder::NeedsYou => "needsYou",
+            InboxOrder::Priority => "priority",
             InboxOrder::Newest => "newest",
             InboxOrder::Oldest => "oldest",
         }
@@ -733,10 +869,143 @@ impl InboxOrder {
     pub fn symbol(self) -> &'static str {
         match self {
             InboxOrder::NeedsYou => "hand.raised",
+            InboxOrder::Priority => "flag",
             InboxOrder::Newest => "arrow.down",
             InboxOrder::Oldest => "arrow.up",
         }
     }
+}
+
+/// What the Inbox's rows are grouped by, from the group menu on its heading.
+/// Grouping keeps the sort: each group sits where its first row would, and
+/// its rows keep their order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum InboxGroup {
+    #[default]
+    None,
+    Project,
+    Folder,
+    Machine,
+}
+
+impl InboxGroup {
+    pub const ALL: [InboxGroup; 4] = [
+        InboxGroup::None,
+        InboxGroup::Project,
+        InboxGroup::Folder,
+        InboxGroup::Machine,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            InboxGroup::None => "None",
+            InboxGroup::Project => "Project",
+            InboxGroup::Folder => "Folder",
+            InboxGroup::Machine => "Machine",
+        }
+    }
+
+    /// The name scripts and the settings file use for it.
+    pub fn name(self) -> &'static str {
+        match self {
+            InboxGroup::None => "none",
+            InboxGroup::Project => "project",
+            InboxGroup::Folder => "folder",
+            InboxGroup::Machine => "machine",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<InboxGroup> {
+        InboxGroup::ALL.into_iter().find(|g| g.name() == name)
+    }
+
+    /// Its icon in the group menu.
+    pub fn symbol(self) -> &'static str {
+        match self {
+            InboxGroup::None => "list.bullet",
+            InboxGroup::Project => "square.stack.3d.up",
+            InboxGroup::Folder => "folder",
+            InboxGroup::Machine => "desktopcomputer",
+        }
+    }
+}
+
+/// One group of the Inbox's rows: `rows[start..start + len]` after
+/// `group_rows`. An empty key is the rows with none ("No project").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupSpan {
+    pub key: String,
+    pub title: String,
+    pub start: usize,
+    pub len: usize,
+}
+
+impl GroupSpan {
+    pub fn contains(&self, index: usize) -> bool {
+        (self.start..self.start + self.len).contains(&index)
+    }
+}
+
+/// A thread's project group: its first project, as its tile shows, or the
+/// empty key for none.
+pub fn project_group(t: &ThreadSummary) -> (String, String) {
+    match t.projects.as_deref().and_then(|p| p.first()) {
+        Some(p) => (
+            p.id.clone(),
+            if p.title.is_empty() {
+                "Untitled project".into()
+            } else {
+                p.title.clone()
+            },
+        ),
+        None => (String::new(), "No project".into()),
+    }
+}
+
+/// A thread's folder group: its whole path, titled by its last part.
+pub fn folder_group(t: &ThreadSummary) -> (String, String) {
+    if t.cwd.trim().is_empty() {
+        (String::new(), "No folder".into())
+    } else {
+        (t.cwd.clone(), folder_name(&t.cwd))
+    }
+}
+
+/// Gathers already-sorted rows into groups by `key_of` (key, title). The
+/// groups go in the order of their first rows, so under Needs you first the
+/// group with the most urgent thread leads. The keyless group goes last,
+/// unless its first row is `urgent`: a card that times out mustn't sink
+/// below threads that can wait.
+pub fn group_rows<T: Borrow<ThreadSummary>>(
+    rows: Vec<T>,
+    key_of: impl Fn(&ThreadSummary) -> (String, String),
+    urgent: impl Fn(&T) -> bool,
+) -> (Vec<T>, Vec<GroupSpan>) {
+    let mut groups: Vec<(String, String, Vec<T>)> = Vec::new();
+    for row in rows {
+        let (key, title) = key_of(summary(&row));
+        match groups.iter_mut().find(|g| g.0 == key) {
+            Some(g) => g.2.push(row),
+            None => groups.push((key, title, vec![row])),
+        }
+    }
+    if let Some(at) = groups.iter().position(|g| g.0.is_empty()) {
+        if !urgent(&groups[at].2[0]) {
+            let keyless = groups.remove(at);
+            groups.push(keyless);
+        }
+    }
+    let (mut out, mut spans) = (Vec::new(), Vec::new());
+    for (key, title, rows) in groups {
+        spans.push(GroupSpan {
+            key,
+            title,
+            start: out.len(),
+            len: rows.len(),
+        });
+        out.extend(rows);
+    }
+    (out, spans)
 }
 
 /// A sidebar section and its threads. The rows are whatever the caller keeps
@@ -847,7 +1116,7 @@ pub fn notification_words(t: &ThreadSummary) -> (String, String) {
         .asks
         .as_ref()
         .and_then(|asks| asks.iter().find(|a| a.ticked != Some(true)))
-        .map(|a| crate::sidebar::preview_plain(&a.action))
+        .map(|a| crate::sidebar::preview_plain(a.preview_words()))
     {
         action
     } else if t.preview.is_empty() {
@@ -897,7 +1166,7 @@ pub fn sections_ordered<'a, T: Borrow<ThreadSummary> + Clone + 'a>(
     order: InboxOrder,
     wakes: &HashMap<String, Wake>,
 ) -> Vec<Section<T>> {
-    sections_with(threads, now_ms, order, wakes, None)
+    sections_with(threads, now_ms, order, wakes, None, &HashMap::new())
 }
 
 /// `sections_ordered` with nested threads (the nestedThreads experiment,
@@ -910,7 +1179,28 @@ pub fn sections_nested<'a, T: Borrow<ThreadSummary> + Clone + 'a>(
     wakes: &HashMap<String, Wake>,
     nesting: &crate::nested::Nesting,
 ) -> Vec<Section<T>> {
-    sections_with(threads, now_ms, order, wakes, Some(nesting))
+    sections_with(
+        threads,
+        now_ms,
+        order,
+        wakes,
+        Some(nesting),
+        &HashMap::new(),
+    )
+}
+
+/// `sections_ordered` or `sections_nested` with each thread's task tier
+/// (`inbox_priority::tiers`), which Priority first sorts by. A nested group
+/// goes by its most pressing thread's.
+pub fn sections_prioritized<'a, T: Borrow<ThreadSummary> + Clone + 'a>(
+    threads: impl IntoIterator<Item = &'a T>,
+    now_ms: i64,
+    order: InboxOrder,
+    wakes: &HashMap<String, Wake>,
+    nesting: Option<&crate::nested::Nesting>,
+    tiers: &HashMap<String, u8>,
+) -> Vec<Section<T>> {
+    sections_with(threads, now_ms, order, wakes, nesting, tiers)
 }
 
 fn sections_with<'a, T: Borrow<ThreadSummary> + Clone + 'a>(
@@ -919,6 +1209,7 @@ fn sections_with<'a, T: Borrow<ThreadSummary> + Clone + 'a>(
     order: InboxOrder,
     wakes: &HashMap<String, Wake>,
     nesting: Option<&crate::nested::Nesting>,
+    tiers: &HashMap<String, u8>,
 ) -> Vec<Section<T>> {
     let (mut starred, mut inbox, mut running, mut hibernating, mut archived) =
         (vec![], vec![], vec![], vec![], vec![]);
@@ -940,17 +1231,31 @@ fn sections_with<'a, T: Borrow<ThreadSummary> + Clone + 'a>(
         };
         section.push(row.clone());
     }
+    let tier_of = |id: &str| {
+        tiers
+            .get(id)
+            .copied()
+            .unwrap_or(crate::inbox_priority::UNRANKED)
+    };
     // A group's row sorts by its most urgent and newest member.
     let keys = |t: &ThreadSummary| match nesting.and_then(|n| n.group(&t.id)) {
         Some(g) => SortKeys {
             urgency: g.urgency,
             activity_ms: g.activity_ms,
             card: g.card,
+            tier: g
+                .children
+                .iter()
+                .map(|id| tier_of(id))
+                .chain([tier_of(&t.id)])
+                .min()
+                .unwrap_or(crate::inbox_priority::UNRANKED),
         },
         None => SortKeys {
             urgency: t.urgency(),
             activity_ms: t.activity_ms(),
             card: t.on_card(),
+            tier: tier_of(&t.id),
         },
     };
     sort_sections(
@@ -1071,6 +1376,8 @@ struct SortKeys {
     urgency: u8,
     activity_ms: i64,
     card: bool,
+    /// Its linked task's tier (inbox_priority.rs), for Priority first.
+    tier: u8,
 }
 
 #[expect(
@@ -1108,6 +1415,17 @@ fn sort_sections<T: Borrow<ThreadSummary>>(
         InboxOrder::NeedsYou => {
             inbox.sort_by_cached_key(|t| (keys(summary(t)).urgency, newest_first(summary(t))))
         }
+        // Pressing tasks first; the rest, low and untasked alike, as Needs
+        // you first has them.
+        InboxOrder::Priority => inbox.sort_by_cached_key(|t| {
+            let k = keys(summary(t));
+            (
+                card_first(summary(t)),
+                k.tier,
+                k.urgency,
+                newest_first(summary(t)),
+            )
+        }),
         InboxOrder::Newest => {
             inbox.sort_by_cached_key(|t| (card_first(summary(t)), newest_first(summary(t))))
         }
@@ -1350,6 +1668,52 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn grouping_keeps_the_sort_and_puts_no_project_last_unless_it_needs_you() {
+        let in_project = |n: u32, id: &str, title: &str| {
+            thread(n, json!({ "projects": [{ "id": id, "title": title }] }))
+        };
+        // Already sorted, as the Inbox hands them over.
+        let rows = vec![
+            thread(1, json!({})),
+            in_project(2, "pb", "Picamie"),
+            in_project(3, "tb", "Threadbear"),
+            in_project(4, "pb", "Picamie"),
+            thread(5, json!({})),
+        ];
+        let (grouped, spans) = group_rows(rows.clone(), project_group, |_: &ThreadSummary| false);
+        let order: Vec<&str> = grouped.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(order, ["t2", "t4", "t3", "t1", "t5"]);
+        let titles: Vec<(&str, usize, usize)> = spans
+            .iter()
+            .map(|g| (g.title.as_str(), g.start, g.len))
+            .collect();
+        assert_eq!(
+            titles,
+            [
+                ("Picamie", 0, 2),
+                ("Threadbear", 2, 1),
+                ("No project", 3, 2)
+            ]
+        );
+        assert!(spans[2].contains(4) && !spans[2].contains(2));
+
+        // A thread with no project that needs Mike keeps its place at the top.
+        let (grouped, spans) = group_rows(rows, project_group, |t: &ThreadSummary| t.id == "t1");
+        assert_eq!(grouped[0].id, "t1");
+        assert_eq!(spans[0].title, "No project");
+    }
+
+    #[test]
+    fn group_names_round_trip() {
+        for g in InboxGroup::ALL {
+            assert_eq!(InboxGroup::from_name(g.name()), Some(g));
+        }
+        assert_eq!(InboxGroup::from_name("tags"), None);
+        let t = thread(1, json!({ "cwd": "/Users/m/dev/me/threadbear/" }));
+        assert_eq!(folder_group(&t).1, "threadbear");
+    }
+
+    #[test]
     fn a_thread_on_its_way_to_another_machine_says_so_in_its_box() {
         let moving = |state: &str| {
             thread(
@@ -1418,58 +1782,15 @@ mod tests {
         );
     }
 
+    // An older runner may still mark a thread as a project's coordinator
+    // (retired 16 Dec 2026): the field is ignored and the row is ordinary.
     #[test]
-    fn coordinator_hints_decode_leniently_and_sort_through_ordinary_sections() {
-        for value in [Value::Null, json!(3), json!({}), json!(""), json!("  ")] {
+    fn a_retired_coordinator_field_is_ignored() {
+        for value in [Value::Null, json!(3), json!({}), json!("p_a")] {
             let row = thread(1, json!({"coordinatorProjectId": value}));
-            assert!(!row.is_coordinator());
             assert_eq!(section_of(&row, now(), &HashMap::new()), "inbox");
+            assert!(!row.hides_done_archive());
         }
-        let asking = thread(
-            1,
-            json!({"coordinatorProjectId":"p_a", "waitState":"card", "needs":"you", "lastSeenSeq":10}),
-        );
-        assert!(asking.is_coordinator());
-        assert_eq!(section_of(&asking, now(), &HashMap::new()), "inbox");
-        assert_eq!(needs_you_count([&asking], now()), 1);
-        let sleeping = thread(
-            2,
-            json!({"coordinatorProjectId":"p_b", "waitState":"hibernating"}),
-        );
-        let gone = thread(
-            3,
-            json!({"coordinatorProjectId":"p_c", "archivedAt":"2026-11-06T09:00:00Z"}),
-        );
-        let starred_coord = thread(
-            4,
-            json!({"coordinatorProjectId":"p_s", "waitState":"hibernating", "starredAt":"2026-11-06T09:30:00Z"}),
-        );
-        let rows = [sleeping, gone, asking, starred_coord];
-        let sections = sections(rows.iter(), now());
-        assert_eq!(
-            sections.iter().map(|s| s.key).collect::<Vec<_>>(),
-            ["starred", "inbox", "hibernating", "archived"]
-        );
-        assert_eq!(ids(&sections, "starred"), ["t4"]);
-        assert_eq!(ids(&sections, "inbox"), ["t1"]);
-        assert_eq!(ids(&sections, "hibernating"), ["t2"]);
-        assert_eq!(ids(&sections, "archived"), ["t3"]);
-        let scheduled = thread(
-            5,
-            json!({"coordinatorProjectId":"p_d", "waitState":"scheduled"}),
-        );
-        assert_eq!(
-            section_of(&scheduled, now(), &HashMap::new()),
-            "hibernating"
-        );
-        let legacy_sleeping = thread(
-            6,
-            json!({"coordinatorProjectId":"p_e", "snoozedUntil":"9999-12-31T00:00:00Z"}),
-        );
-        assert_eq!(
-            section_of(&legacy_sleeping, now(), &HashMap::new()),
-            "hibernating"
-        );
     }
 
     fn thread(n: u32, over: Value) -> ThreadSummary {
@@ -1953,5 +2274,51 @@ mod tests {
                 ..Default::default()
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod event_watch_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn direct_message_changes_the_watch_sentence() {
+        let mut watch: EventWatch = serde_json::from_value(json!({
+            "id":"w","title":"New DM","until":"later",
+            "sources":[{"kind":"slack","label":"Your DM","directMessage":true},
+                       {"kind":"email","label":"Review"}]
+        }))
+        .unwrap();
+        assert_eq!(watch.message_noun(), "message");
+        watch.sources.remove(0);
+        assert_eq!(watch.message_noun(), "reply");
+    }
+
+    #[test]
+    fn watch_person_scopes_the_reply_sources_in_wire_order() {
+        let summary: ThreadSummary = serde_json::from_value(json!({
+            "id":"t", "eventWatch":{
+                "id":"v1","person":"Ada Pace", "title":"Reply or build", "until":"2026-12-21T10:00:00Z",
+                "sources":[{"kind":"github","label":"Build"},{"kind":"email","label":"Case"},
+                           {"kind":"thread","label":"Report"},{"kind":"slack","label":"#dev"}]
+            }
+        })).unwrap();
+        assert!(summary.hides_done_archive());
+        let watch = summary.event_watch.unwrap();
+        assert!(watch.covers_note(
+            "Hibernating until the first match for “Reply or build”, or Friday at the latest."
+        ));
+        assert!(!watch.covers_note(
+            "Hibernating until the first match for “Another reply”, or Friday at the latest."
+        ));
+        assert_eq!(watch.reply_indices(), [1, 3]);
+        assert_eq!(watch.sources[0].name(), "GitHub");
+        assert!(!watch.undo && !watch.stopped);
+        // A malformed source must never shift the next source's action onto it.
+        let malformed: ThreadSummary = serde_json::from_value(json!({
+            "id":"t", "eventWatch":{"id":"v1","title":"Update","until":"later","sources":[null,{"kind":"slack","label":"#dev"}]}
+        })).unwrap();
+        assert!(malformed.event_watch.is_none());
     }
 }

@@ -34,8 +34,18 @@ const RELAY_URL = 'https://impartial-hound-393.ap-southeast-2.convex.site';
 // endpoint and this deployment posts to it itself (sendWebPush), relay or not.
 type Target = { apnsToken: string; environment: 'sandbox' | 'production'; notify: 'away' | 'always' | 'off'; pushKey?: string; platform?: 'android' | 'webpush'; webPush?: { p256dh: string; auth: string } };
 
-// This deployment's own site address (relay registration, the VAPID subject).
+// Public site address, also used for the VAPID subject.
 const siteUrl = (): string | undefined => process.env.CONVEX_SITE_URL;
+
+// A custom HTTP Actions domain changes public links. The relay still
+// registers the deployment at its original Convex site (including region).
+function findRelayDeploymentUrl(): string | undefined {
+  const site = siteUrl();
+  if (!site || /^https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)?\.convex\.site\/?$/i.test(site)) return site;
+  const cloud = process.env.CONVEX_CLOUD_URL ?? '';
+  const deployment = /^https:\/\/([a-z0-9]+(?:-[a-z0-9]+)*(?:\.[a-z0-9]+(?:-[a-z0-9]+)*)?)\.convex\.cloud\/?$/i.exec(cloud);
+  return deployment ? `https://${deployment[1]}.convex.site` : site;
+}
 
 // fresh: this send registered it, so a refusal of it isn't an old key's.
 type Install = { attempt: string; installId: string; installKey: string; fresh?: boolean };
@@ -72,7 +82,7 @@ async function register(ctx: ActionCtx, url: string, attempt: string, until: num
   // names by posting the nonce back to that deployment's /relay/verify
   // (http.ts), so nobody can use up its allowance of new installs by
   // calling /register anonymously (relay/convex/http.ts).
-  const deployment = siteUrl();
+  const deployment = findRelayDeploymentUrl();
   const nonce = randomBytes(24).toString('hex');
   // Too little of its time left to wait for an answer: another send takes over (startRelayCheck).
   if (deployment && (await ctx.runMutation(internal.devices.startRelayCheck, { nonce, attempt })) === false) return { retake: true };
@@ -156,7 +166,14 @@ async function sendViaRelay(ctx: ActionCtx, alert: { title: string; body: string
         break;
       }
     }
-    if (!valid) return { sent, failed: failed + targets.length - i, broken: broken + targets.length - i, failure: r.reason ?? 'Invalid relay response' };
+    if (!valid) {
+      failed++;
+      broken++;
+      const why = r.reason ?? 'Invalid relay response';
+      console.warn(`[relay] ${why} for …${t.apnsToken.slice(-6)}`);
+      failure ??= why;
+      continue;
+    }
     if (r.ok) sent++;
     else {
       failed++;
@@ -164,7 +181,7 @@ async function sendViaRelay(ctx: ActionCtx, alert: { title: string; body: string
       // relay's own HTTP status and error.
       const said = failureText(typeof r.status === 'number' ? r.status : status, r.reason ?? r.error);
       console.warn(`[relay] ${said} for …${t.apnsToken.slice(-6)}`);
-      if (r.gone) await ctx.runMutation(internal.devices.drop, { apnsToken: t.apnsToken });
+      if (r.gone && r.status !== 0) await ctx.runMutation(internal.devices.drop, { apnsToken: t.apnsToken });
       else {
         broken++;
         failure ??= said;
@@ -250,7 +267,7 @@ type SendSummary = { sent: number; failed: number; skipped?: string; broken?: nu
 const vSendResult = v.object({ sent: v.number(), failed: v.number(), skipped: v.optional(v.string()) });
 
 // The payload the phone app expects (docs/convex-backend.md, section 6).
-async function sendAlert(ctx: ActionCtx, alert: { title: string; body: string; threadId: string }, which: (notify: 'away' | 'always' | 'off') => boolean = (n) => n !== 'off'): Promise<SendSummary> {
+async function sendAlert(ctx: ActionCtx, alert: { title: string; body: string; threadId: string }, which: (notify: 'away' | 'always' | 'off', target: Target) => boolean = (n) => n !== 'off'): Promise<SendSummary> {
   const viaRelay = !apnsConfig() || process.env.PUSH_VIA === 'relay';
   // A throw (a malformed APNS_KEY_P8 makes signing throw) counts as a
   // failure too, or a broken key would never be reported.
@@ -273,10 +290,10 @@ function both(a: SendSummary, b: SendSummary): SendSummary {
   return { sent: a.sent + b.sent, failed: a.failed + b.failed, ...(bad ? { broken: bad } : {}), ...(why ? { failure: why } : {}) };
 }
 
-async function deliver(ctx: ActionCtx, alert: { title: string; body: string; threadId: string }, which: (notify: 'away' | 'always' | 'off') => boolean): Promise<SendSummary> {
+async function deliver(ctx: ActionCtx, alert: { title: string; body: string; threadId: string }, which: (notify: 'away' | 'always' | 'off', target: Target) => boolean): Promise<SendSummary> {
   // Not to a phone that has this thread open on screen (phone:setViewing).
   const all: Target[] = await ctx.runQuery(internal.devices.targets, { about: alert.threadId });
-  const chosen = all.filter((t) => which(t.notify));
+  const chosen = all.filter((t) => which(t.notify, t));
   if (!chosen.length) return { sent: 0, failed: 0, skipped: 'noDevices' };
   // UnifiedPush phones are sent to from here, whatever else is set up.
   const web = chosen.filter((t) => t.platform === 'webpush');
@@ -484,6 +501,37 @@ export const notify = internalAction({
   },
 });
 
+// Scheduled by requestArtifactAccess when a visitor asks to view a private
+// hosted HTML page (API 129). Re-checks live state before and after sending so
+// a delayed push never lingers after approval/ignore/removal, uses an opaque
+// pushId so the page slug never leaves the deployment, and targets Apple
+// devices (Android does not yet show the approve UI).
+export const notifyAccessRequest = internalAction({
+  args: { slug: v.string(), requesterName: v.optional(v.string()) },
+  returns: vSendResult,
+  handler: async (ctx, { slug, requesterName }): Promise<SendSummary> => {
+    const info: { title: string; pushId: string; atMac: boolean } | null = await ctx.runQuery(internal.devices.accessRequestForPush, { slug });
+    if (!info) return { sent: 0, failed: 0, skipped: 'noLongerPending' };
+    const who = requesterName?.trim();
+    const alert = {
+      title: 'Access request',
+      body: who ? `“${who}” asked to view “${info.title}”` : `Someone asked to view “${info.title}”`,
+      threadId: info.pushId,
+    };
+    const isApple = (t: Target) => t.platform !== 'android' && t.platform !== 'webpush';
+    const r = info.atMac
+      ? await sendAlert(ctx, alert, (n, t) => n === 'always' && isApple(t))
+      : await sendAlert(ctx, alert, (n, t) => n !== 'off' && isApple(t));
+    if (r.sent > 0) {
+      const stillPending = await ctx.runQuery(internal.devices.accessRequestForPush, { slug });
+      if (!stillPending) {
+        await ctx.scheduler.runAfter(0, internal.push.clear, { threadId: info.pushId });
+      }
+    }
+    return info.atMac && r.skipped === 'noDevices' ? { ...r, skipped: 'atMac' } : r;
+  },
+});
+
 // A test to every registered phone:
 //   npx convex run push:test '{"body":"hello from Convex"}' --prod
 // (PUSH_VIA=relay in the env sends through the relay even with a key.)
@@ -553,7 +601,11 @@ export const clear = internalAction({
         }, fetch, Math.max(1, Math.min(5000, until - Date.now())));
         // A relay from before /clear: nothing to do, and no use trying the rest.
         if (res?.status === 404) return { sent, failed };
-        if (!res.valid) return { sent, failed: failed + relayed.length - i };
+        if (!res.valid) {
+          failed++;
+          console.warn(`[relay] clear ${res.body.reason ?? 'Invalid relay response'} for …${t.apnsToken.slice(-6)}`);
+          continue;
+        }
         const r = res.body;
         if (r.ok) sent++;
         else {
@@ -561,7 +613,7 @@ export const clear = internalAction({
           console.warn(`[relay] clear ${failureText(typeof r.status === 'number' ? r.status : (res?.status ?? 0), r.reason)} for …${t.apnsToken.slice(-6)}`);
           // A phone the relay says is gone goes, as after a send: each clear
           // to it uses up the relay's bad-token allowance (Daybreak 169).
-          if (r.gone) await ctx.runMutation(internal.devices.drop, { apnsToken: t.apnsToken });
+          if (r.gone && r.status !== 0) await ctx.runMutation(internal.devices.drop, { apnsToken: t.apnsToken });
         }
       }
     }

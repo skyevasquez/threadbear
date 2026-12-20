@@ -20,12 +20,14 @@ test('the heading says who reviewed and how it came out, without the login', () 
   assert.equal(reviewHeading(ledger), 'Reviewed by Codex: all answered');
   assert.equal(reviewHeading({ ...ledger, rounds: 2, findings: [{ ...ledger.findings[0]!, outcome: undefined }] }), 'Reviewed by Codex, 2 rounds: 1 open');
   assert.equal(reviewHeading({ ...ledger, passed: true, findings: [] }), 'Reviewed by Codex: nothing found');
-  assert.equal(reviewHeading({ ...ledger, independent: false, unstructured: true }), 'Reviewed by a fresh Codex session: see its reply');
+  assert.equal(reviewHeading({ ...ledger, unstructured: true, findings: [] }), 'Not reviewed · No verdict received');
+  assert.equal(reviewHeading({ ...ledger, unstructured: true }), 'Review incomplete · Missing verdict');
 });
 
 test("a finding's line says what was done, the note, how serious and where", () => {
   assert.equal(findingDetail(ledger.findings[0]!), 'Fixed · serious · src/app.ts:3');
   assert.equal(findingDetail(ledger.findings[1]!), 'Disputed: It logs a hash.');
+  assert.equal(findingDetail({ ...ledger.findings[1]!, outcome: 'parked', note: 'Old.' }), 'Set aside: Old.');
   assert.equal(findingDetail({ id: 3, round: 1, severity: 'medium', claim: 'x' }), 'No answer');
 });
 

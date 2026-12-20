@@ -364,11 +364,21 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
         lastServerUserPrefs = cur
     }
 
-    private fun buildLocalUserPrefsSeed(): UserPrefsPatch = UserPrefsPatch(
-        recentSlash = if (lastServerUserPrefs.rev("recentSlash") == 0 && _recentSlash.value.isNotEmpty()) _recentSlash.value else null,
-        lastPicker = if (lastServerUserPrefs.rev("lastPicker") == 0 && !lastPickerPrefs.isEmpty) lastPickerPrefs else null,
-        accent = if (lastServerUserPrefs.rev("accent") == 0 && accentChoice != AccentChoice.SYSTEM) accentChoice.wire else null,
-    )
+    private fun buildLocalUserPrefsSeed(): UserPrefsPatch {
+        val seededPicker = if (lastServerUserPrefs.rev("lastPicker") == 0 && !lastPickerPrefs.isEmpty) {
+            val pid = lastPickerPrefs.poolId
+            val isFolderKept = pid != null && runners.value.any { r ->
+                r.usagePools.orEmpty().any { it.id == pid && it.folderKept }
+            }
+            val cleaned = if (isFolderKept) lastPickerPrefs.copy(poolId = null) else lastPickerPrefs
+            if (cleaned.isEmpty) null else cleaned
+        } else null
+        return UserPrefsPatch(
+            recentSlash = if (lastServerUserPrefs.rev("recentSlash") == 0 && _recentSlash.value.isNotEmpty()) _recentSlash.value else null,
+            lastPicker = seededPicker,
+            accent = if (lastServerUserPrefs.rev("accent") == 0 && accentChoice != AccentChoice.SYSTEM) accentChoice.wire else null,
+        )
+    }
 
     private fun receiveUserPrefs(remote: UserPrefsSnapshot?) {
         if (remote != null) {
@@ -513,14 +523,18 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
         }
     }
 
-    fun rememberNewThreadPicker(poolId: String?, provider: String?, modelId: String?, effort: String?) {
+    fun rememberNewThreadPicker(poolId: String?, provider: String?, modelId: String?, effort: String?, folderKept: Boolean = false) {
         val before = lastPickerPrefs
         var nextPool = before.poolId
         val nextPP = before.poolProviders.toMutableMap()
         val nextModels = before.models.toMutableMap()
         val nextEfforts = before.efforts.toMutableMap()
         if (!poolId.isNullOrEmpty()) {
-            nextPool = poolId
+            if (folderKept) {
+                if (nextPool == poolId) nextPool = null
+            } else {
+                nextPool = poolId
+            }
             if (!provider.isNullOrEmpty()) nextPP[poolId] = provider
         }
         if (!provider.isNullOrEmpty()) {
@@ -599,9 +613,7 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
     /** The inbox's and the shell's own state (ShellModel.kt): Settings, row moves. */
     val shell: ShellModel by lazy { ShellModel(this, context, scope) }
 
-    init {
-        store.load()?.let { connect(it) }
-    }
+    private var deliveredTargets: List<PhoneRunner>? = null
 
     /** The backend's API version, 0 until phone:me has answered. */
     val apiVersion: Int get() = knownApi
@@ -620,9 +632,12 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
         closeLater(transport)
         val t = ConvexFfiTransport(pairing.deploymentUrl)
         transport = t
+        val newPairing = _pairing.value != pairing || !shell.hasStartStore
+        if (newPairing) deliveredTargets = null
         _pairing.value = pairing
         val b = PhoneBackend(t, pairing.token, httpQuery = PhoneBackend.httpQueryFor(pairing.deploymentUrl))
         _backend.value = b
+        if (newPairing) shell.restoreStarts(pairing.deploymentUrl, pairing.token)
         _connection.value += 1
         watchdog.connectionStarted(Instant.now(), automatic = automatic)
         askIdentity(b)
@@ -694,6 +709,8 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
     private fun onRunnersDelivered(b: PhoneBackend, list: List<PhoneRunner>) {
         if (_backend.value === b) {
             watchdog.runnersDelivered(list, Instant.now())
+            deliveredTargets = list
+            shell.rememberTargets(list)
         }
     }
 
@@ -774,6 +791,7 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
                     val me = b.me()
                     if (_backend.value !== b) return@launch
                     setIdentity(me)
+                    deliveredTargets?.let { shell.rememberTargets(it) }
                     registerPush()
                     sendNotifyMode(b)
                     return@launch
@@ -1100,6 +1118,7 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
         refusedWords.value = emptyMap()
         refusalsSaid.clear()
         _pushToken.value = null
+        shell.clear()
         shell.pushToken.value = null
         if (forget) scope.launch { pushLock.withLock { Push.forget(appContext) } }
     }
@@ -1109,7 +1128,6 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
         pairingChanged(forget = true)
         commands.clear()
         pendingSettings.clear()
-        shell.clear()
         probeJob?.cancel()
         probeJob = null
         resetStarredSync()
@@ -1216,7 +1234,7 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
             is ThreadChange.Star -> Triple(CommandKey.Star(threadId), if (change.on) "on" else "off", if (change.on) "star" else "unstar")
             ThreadChange.Wake -> Triple(CommandKey.Wake(threadId), null, "wake")
             ThreadChange.MarkSeen -> Triple(CommandKey.MarkSeen(threadId), null, "mark as read")
-            ThreadChange.Unarchive -> Triple(CommandKey.Unarchive(threadId), null, "bring back")
+            ThreadChange.Unarchive, is ThreadChange.UnarchiveWithVerdict -> Triple(CommandKey.Unarchive(threadId), null, "bring back")
         }
         val b = _backend.value ?: return
         // Brought back: an archive of it from here that's done but not yet let go mustn't hide it.
@@ -1348,6 +1366,11 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
             else -> e.message ?: "Something went wrong"
         }
         note(text)
+    }
+
+    // Restoring starts constructs ShellModel, which uses the runners flow.
+    init {
+        store.load()?.let { connect(it) }
     }
 }
 

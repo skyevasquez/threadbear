@@ -62,6 +62,12 @@ struct ThreadView: View {
     /// Follow-ups ticked on the done card, and the reply it's under.
     @State private var nextPicks: Set<Int> = []
     @State private var nextPickedFor: Int?
+    /// Save as task: the follow-up whose sheet is open, what each row of the
+    /// card saved as (for the card's life, under the reply at `seq`), and a
+    /// short "Saved #N to Backlog" after a save.
+    @State private var followUpToSave: FollowUpToSave?
+    @State private var savedFollowUps: (seq: Int?, rows: [Int: String]) = (nil, [:])
+    @State private var savedToast: String?
     /// A card's answer is on its way to the backend: it spins and can't be
     /// pressed again. Uploading first can take a while.
     @State private var sendingCard = false
@@ -138,6 +144,27 @@ struct ThreadView: View {
         }
         .hibernateDialog(for: $hibernateTarget, leaving: { dismiss() })
         .renameDialog(for: $renameTarget)
+        .sheet(item: $followUpToSave) { followUp in
+            if let thread = detail?.thread {
+                SaveTaskSheet(thread: thread, followUp: followUp, projects: model.projectList.filter { $0.runnerId == thread.runnerId || $0.runnerId == nil }) { number, project in
+                    markSaved(followUp, number: number, project: project)
+                }
+            }
+        }
+        .overlay(alignment: .top) {
+            if let savedToast {
+                Text(savedToast)
+                    .font(.subheadline)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(.regularMaterial, in: Capsule())
+                    // At the top, clear of the card it's about and the composer.
+                    .padding(.top, 8)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+                    .accessibilityAddTraits(.isStaticText)
+            }
+        }
+        .animation(.easeOut(duration: 0.2), value: savedToast)
         .sheet(item: $projectShown) { target in
             ProjectSheet(target: target) { pushThread($0) }
         }
@@ -207,6 +234,25 @@ struct ThreadView: View {
                 model.opensModelPickerAtLaunch = false
                 modelPickerShown = true
             }
+            // For sim-shots.sh: Save as task on the card's first follow-up,
+            // its sheet open ("savetask"), or saved already ("savedtask").
+            let args = ProcessInfo.processInfo.arguments
+            if model.isFake, args.contains("-ThreadbearSaveTask") || args.contains("-ThreadbearSavedTask") {
+                for _ in 0..<50 where detail == nil { try? await Task.sleep(for: .milliseconds(100)) }
+                // And its messages, which key the card.
+                try? await Task.sleep(for: .seconds(1))
+                if let thread = detail?.thread, let text = thread.next?.first {
+                    let seq = (history.live != nil ? history.messages : detail?.messages ?? []).last?.seq
+                    let followUp = FollowUpToSave(index: 0, seq: seq, text: text)
+                    if args.contains("-ThreadbearSavedTask"), let backend = model.backend,
+                       let made = try? await backend.createTask(runnerId: thread.runnerId, title: FollowUpTask.title(text), projectIds: [],
+                                                                details: FollowUpTask.details(text), threadId: thread.threadId) {
+                        markSaved(followUp, number: made.number, project: nil)
+                    } else {
+                        followUpToSave = followUp
+                    }
+                }
+            }
             // For sim-shots.sh: a reply box with something typed in.
             if let text = model.draftText {
                 draft = text
@@ -249,6 +295,8 @@ struct ThreadView: View {
         let canLoadMore = paged ? history.hasMore : thread.hasEarlier(than: detail.messages.first?.seq)
         // Paged: a chunk has been asked for, or is waiting for the list to
         // stop, and isn't shown yet.
+        // The message the thread opened with stays open: it sets the thread up.
+        let opening = FoldedMessage.openingSeq(messages, atStart: !canLoadMore)
         let loadingMore = paged ? (loadingChunk || heldPage != nil || heldChunk != nil) : loadingBefore == detail.messages.first?.seq
         return ScrollViewReader { proxy in
             ScrollView {
@@ -283,12 +331,19 @@ struct ThreadView: View {
                         case let .message(message) where message.plan: PlanCard(message: message)
                         case let .message(message) where message.seq == reviewAt:
                             if let review = thread.review { ReviewRow(review: review, openThread: { pushThread($0) }) }
-                            MessageView(message: message, pinned: pins.under[message.seq] ?? [])
-                        case let .message(message): MessageView(message: message, pinned: pins.under[message.seq] ?? [])
+                            MessageView(message: message, pinned: pins.under[message.seq] ?? [], folds: message.folds && message.seq != opening)
+                        case let .message(message):
+                            MessageView(message: message, pinned: pins.under[message.seq] ?? [], folds: message.folds && message.seq != opening)
                         case let .tools(run): ToolRunView(items: run)
                         case let .worked(worked): WorkedView(worked: worked)
-                        case let .gap(gap): GapView(gap: gap)
-                        case let .note(note): LoginNoteView(text: note.text)
+                        case let .gap(gap): NoteRow(gap: gap)
+                        case let .note(note):
+                            let pill = NotePill(note: note)
+                            NoteRow(note: note,
+                                    buttons: NoteButton.buttons(for: pill, note: note, in: messages, thread: model.shown(thread),
+                                                                now: model.now, canSayShouldHaveShown: model.canSayShouldHaveShown)) {
+                                model.change(thread.threadId, $0.change)
+                            }
                         }
                     }
                     ForEach(pins.trailing) { PinnedPicture(image: $0) }
@@ -306,7 +361,7 @@ struct ThreadView: View {
                             .id(pending.id)
                             .transition(Juice.cardGoes)
                     } else if thread.isBusy || (thread.working != nil && !asksShowing(thread)) {
-                        WorkingLine(text: thread.working)
+                        WorkingLine(text: thread.working, since: thread.isBusy && history.live != nil ? Turns.liveStart(messages) : nil)
                             .id("working:\(thread.status == .running)")
                     } else if let asks = thread.asks, !asks.isEmpty, showsAsks(thread) {
                         // A finished turn's card shows while its sub-agents
@@ -321,6 +376,14 @@ struct ThreadView: View {
                             if pickedFor != thread.asksSeq { picks = [:]; askNote = ""; pickedFor = thread.asksSeq }
                         }
                         .transition(Juice.cardGoes)
+                    } else if thread.waitingForRoom != nil, thread.archivedAt == nil, !InboxSections.isSnoozed(thread, now: model.now) {
+                        Label(RowStatus.waitingForRoomBanner(thread, now: model.now), systemImage: "clock")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    } else if thread.waitingForNetwork != nil {
+                        Label("Waiting for connection. Carries on by itself once it's back.", systemImage: "wifi.slash")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
                     } else if thread.status == .error {
                         Label("The last turn failed. Send a message to try again.", systemImage: "exclamationmark.triangle")
                             .font(.subheadline)
@@ -329,11 +392,20 @@ struct ThreadView: View {
                         // Ticked follow-ups go from the card's Send on their
                         // own; anything typed stays in the box for later.
                         // Already archived, its button takes it back to the inbox (26 Nov).
-                        DoneCard(next: thread.next ?? [], nextPick: thread.nextPick, nextSuggested: thread.nextSuggestedIndex, looseEnds: thread.looseEnds ?? [], openThread: { pushThread($0) }, picked: $nextPicks, busy: sendingCard, archived: thread.archivedAt != nil) {
+                        DoneCard(next: thread.next ?? [], nextPick: thread.nextPick, nextSuggested: thread.nextSuggestedIndex, looseEnds: thread.looseEnds ?? [],
+                                 tasks: DoneTaskRows(strip: thread.doneTasks, pending: model.doneTaskTick(thread.threadId)),
+                                 tasksBusy: model.doneTaskBusy(thread.threadId), tick: { model.tickDoneTask(thread.threadId, $0) },
+                                 openThread: { pushThread($0) }, picked: $nextPicks, busy: sendingCard, archived: thread.archivedAt != nil) {
                             sendCard(thread, lastSeq: messages.last?.seq)
                         } archive: {
                             if thread.archivedAt != nil { change(.unarchive) } else { archive() }
                         }
+                        // A local struct's trailing closures fill send and archive, so these go by name after.
+                        .savingTasks(model.canSaveFollowUps(thread) ? { index in
+                            let next = thread.next ?? []
+                            guard next.indices.contains(index) else { return }
+                            followUpToSave = FollowUpToSave(index: index, seq: messages.last?.seq, text: next[index])
+                        } : nil, savedAs: savedFollowUps.seq == messages.last?.seq ? savedFollowUps.rows : [:])
                         .onChange(of: messages.last?.seq, initial: true) {
                             // A new reply's card starts with nothing ticked.
                             if nextPickedFor != messages.last?.seq { nextPicks = []; nextPickedFor = messages.last?.seq }
@@ -461,6 +533,20 @@ struct ThreadView: View {
             workLink = hit
         }
         return .handled
+    }
+
+    /// A follow-up saved as a task: its row says so for the card's life, and
+    /// a note at the bottom says so for a moment.
+    private func markSaved(_ followUp: FollowUpToSave, number: Int, project: String?) {
+        var rows = savedFollowUps.seq == followUp.seq ? savedFollowUps.rows : [:]
+        rows[followUp.index] = "Saved as #\(number)" + (project.map { " in \($0)" } ?? "")
+        savedFollowUps = (followUp.seq, rows)
+        let note = "Saved #\(number) to Backlog"
+        savedToast = note
+        Task {
+            try? await Task.sleep(for: .seconds(2.5))
+            if savedToast == note { savedToast = nil }
+        }
     }
 
     /// "Waiting for the Mac" while a command sits in the queue, so a
@@ -934,16 +1020,27 @@ struct MessageView: View {
     var message: PhoneMessage
     /// Pictures the agent pinned during the turn this replies to.
     var pinned: [MessageImage] = []
+    /// A schedule's or another thread's message, not the thread's opening
+    /// one: one line until tapped open (FoldedMessageLine).
+    var folds = false
+    @State private var open = false
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.displayScale) private var displayScale
     @Environment(\.threadPictures) private var pictures
 
     var body: some View {
         switch message.role {
+        case .user where folds && message.isFromSchedule:
+            // A schedule's: a blue "Scheduled message" pill on a line, like a
+            // note's, that opens into a note's box with the message in it
+            // (Mike, 19 Dec 2026, option A of review 8e97aa7f).
+            NoteRow(scheduled: message)
+        case .user where folds && !open:
+            FoldedMessageLine(message: message) { open = true }
         case .user where message.agentHeader != nil:
-            AgentMessageCard(header: message.agentHeader!, seq: message.seq)
+            AgentMessageCard(header: message.agentHeader!, seq: message.seq, fold: folds ? { open = false } : nil)
         case .user where message.scheduledCard != nil:
-            ScheduledMessageCard(card: message.scheduledCard!, seq: message.seq)
+            ScheduledMessageCard(card: message.scheduledCard!, seq: message.seq, fold: folds ? { open = false } : nil)
         case .user:
             VStack(alignment: .trailing, spacing: 4) {
                 // The photos he sent, over his words as the Mac shows them,
@@ -986,7 +1083,7 @@ struct MessageView: View {
         // Drawn by the thread as an item of its own (ThreadItem.note); here
         // only if one is ever handed a message view.
         case .note:
-            LoginNoteView(text: message.text)
+            NoteRow(note: message)
         }
     }
 
@@ -1057,16 +1154,18 @@ struct MessageView: View {
 struct ScheduledMessageCard: View {
     var card: (label: String, body: String)
     var seq: Int
+    /// Opened from its folded line: the top line folds it again.
+    var fold: (() -> Void)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Label {
-                Text(card.label).lineLimit(2)
-            } icon: {
-                Image(systemName: "clock")
+            CardTopLine(fold: fold) {
+                Label {
+                    Text(card.label).lineLimit(2)
+                } icon: {
+                    Image(systemName: "clock")
+                }
             }
-            .font(.footnote)
-            .foregroundStyle(.secondary)
             if !card.body.isEmpty {
                 MarkdownText(card.body, seq: seq)
                     .textSelection(.enabled)
@@ -1086,16 +1185,18 @@ struct ScheduledMessageCard: View {
 struct AgentMessageCard: View {
     var header: AgentHeader
     var seq: Int
+    /// Opened from its folded line: the top line folds it again.
+    var fold: (() -> Void)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Label {
-                Text(from).lineLimit(2)
-            } icon: {
-                Image(systemName: header.movedTo == nil ? "arrow.turn.down.right" : "folder")
+            CardTopLine(fold: fold) {
+                Label {
+                    Text(from).lineLimit(2)
+                } icon: {
+                    Image(systemName: header.movedTo == nil ? "arrow.turn.down.right" : "folder")
+                }
             }
-            .font(.footnote)
-            .foregroundStyle(.secondary)
             let body = header.body.trimmingCharacters(in: .whitespacesAndNewlines)
             if !body.isEmpty {
                 MarkdownText(body, seq: seq)
@@ -1113,6 +1214,103 @@ struct AgentMessageCard: View {
             return "Left by this thread's agent when it moved to \((folder as NSString).abbreviatingWithTildeInPath)"
         }
         return "From the agent in \(header.title.isEmpty ? header.threadId : header.title)"
+    }
+}
+
+/// A schedule's or agent's card's top line: quiet, and with `fold` a
+/// button with a chevron that folds the card back to its line.
+private struct CardTopLine<Content: View>: View {
+    var fold: (() -> Void)?
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        Group {
+            if let fold {
+                Button(action: fold) {
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        content
+                        Image(systemName: "chevron.down").imageScale(.small).foregroundStyle(.tertiary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("Folds it to one line")
+            } else {
+                content
+            }
+        }
+        .font(.footnote)
+        .foregroundStyle(.secondary)
+    }
+}
+
+/// A message from another thread's agent, folded to one line (Mike, 3 Dec
+/// 2026, as on the Mac: threads briefing each other each ran a card tall).
+/// The arrow and the sending thread, kept whole up to 40% of the line; then
+/// its gist (its first sentence), truncating; then a chevron. A tap opens
+/// the card, whose top line folds it again. `PhoneMessage.folds` says which
+/// messages fold; a schedule's folds to a pill instead (NoteRow).
+struct FoldedMessageLine: View {
+    var message: PhoneMessage
+    var open: () -> Void
+
+    var body: some View {
+        Button(action: open) {
+            FoldedLineLayout {
+                Image(systemName: "arrow.turn.down.right")
+                    .imageScale(.small)
+                    .foregroundStyle(.tertiary)
+                Text(senderName)
+                    .lineLimit(1)
+                    .foregroundStyle(.tint)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Color.accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                Text(message.gist).lineLimit(1).foregroundStyle(.secondary)
+                Image(systemName: "chevron.right").imageScale(.small).foregroundStyle(.tertiary)
+            }
+            .font(.footnote)
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityHint("Shows the whole message")
+    }
+
+    private var senderName: String {
+        guard let header = message.agentHeader else { return "" }
+        return header.title.isEmpty ? header.threadId : header.title
+    }
+}
+
+/// The folded line's four parts in a row: the icon, the sender at its own
+/// width up to 40% of the line, the gist in what's left (truncating), and
+/// the chevron, each centred on the line.
+private struct FoldedLineLayout: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let widths = self.widths(proposal.width, subviews)
+        let height = zip(subviews, widths).map { $0.sizeThatFits(ProposedViewSize(width: $1, height: nil)).height }.max() ?? 0
+        return CGSize(width: proposal.width ?? (widths.reduce(0, +) + gaps(subviews.count)), height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        for (i, (view, width)) in zip(subviews, widths(bounds.width, subviews)).enumerated() {
+            view.place(at: CGPoint(x: x, y: bounds.midY), anchor: .leading, proposal: ProposedViewSize(width: width, height: nil))
+            x += width + gap(after: i, of: subviews.count)
+        }
+    }
+
+    private func gap(after i: Int, of count: Int) -> CGFloat { i == count - 1 ? 0 : i == count - 2 ? 4 : 6 }
+    private func gaps(_ count: Int) -> CGFloat { (0..<count).map { gap(after: $0, of: count) }.reduce(0, +) }
+
+    private func widths(_ available: CGFloat?, _ subviews: Subviews) -> [CGFloat] {
+        let ideal = subviews.map { $0.sizeThatFits(.unspecified).width }
+        guard let available, subviews.count == 4 else { return ideal }
+        let sender = min(ideal[1], available * 0.4)
+        let gist = max(0, min(ideal[2], available - ideal[0] - sender - ideal[3] - gaps(4)))
+        return [ideal[0], sender, gist, ideal[3]]
     }
 }
 

@@ -3,6 +3,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import crypto from 'node:crypto';
+import { ownerSaidExtra, readOwnerSaid } from '../../src/owner-said.ts';
 import path from 'node:path';
 import { FakeAccounts, makeHarness, tick, tmpDir } from '../helpers/fakes.ts';
 import { sleepCommand } from '../helpers/platform.ts';
@@ -63,6 +65,47 @@ test('scheduleChecks: what the check prints goes into the message', async () => 
   sched.stop();
 });
 
+// Said aloud (owner-said.ts): only a schedule the user listed gets a file
+// for the words its check matched, and the signed line under its output;
+// the thread it starts is that schedule's, and its message is one the
+// runner would read the words back from.
+test("scheduleChecks: a listed schedule's check hands on what the user said, and no other's does", async () => {
+  const h = makeHarness();
+  const sign = (t: string) => crypto.createHash('sha256').update(`key${t}`).digest('hex');
+  const listed = new Set<string>();
+  const sched = new Scheduler({
+    runner: h.runner,
+    home: h.home,
+    clock: h.clock,
+    log: nullLogger,
+    zone: () => 'UTC',
+    ownerVoice: { listed: (id) => listed.has(id), line: (id, words, block, at) => ownerSaidExtra(id, words, block, at, sign) },
+    runCheck: async (p) => {
+      asked[p.command] = p.ownerVoice;
+      // A check hands words over whether or not it was given a file for them.
+      return { ok: true, output: '    | Mike: hey Earshot, plant the lettuce', ownerSaid: ['plant the lettuce'] };
+    },
+  });
+  sched.start();
+  const asked: Record<string, boolean | undefined> = {};
+  const plain = await sched.create({ text: 'Someone said Earshot', title: 'Watch Sentry', cron: '*/5 * * * *', check: 'plain-check' });
+  const sc = await sched.create({ text: 'Someone said Earshot', title: 'Watch Sentry', cron: '*/5 * * * *', check: 'earshot-check' });
+  listed.add(sc.id);
+  h.clock.advance(5 * MIN);
+  await tick(8);
+  assert.deepEqual(asked, { 'plain-check': undefined, 'earshot-check': true }, 'only the listed one gets a file for its words');
+  const of = (id: string) => {
+    const t = newThreads(h).find((x) => x.schedule?.id === id)!;
+    const e = h.events(t.id).find((x) => x.type === 'user.message');
+    return { text: e.text as string, said: readOwnerSaid(e.text as string, id, Date.parse(e.ts as string), sign) };
+  };
+  assert.doesNotMatch(of(plain.id).text, /owner-said/);
+  assert.deepEqual(of(plain.id).said, []);
+  assert.match(of(sc.id).text, /```\n\nVoice check: [^\n]*\nowner-said [^\n]*$/);
+  assert.deepEqual(of(sc.id).said, ['plant the lettuce']);
+  sched.stop();
+});
+
 test('scheduleChecks: a failing check runs anyway, with the error', async () => {
   const { h, sched } = setup({ result: () => ({ ok: false, output: 'sentry: command not found', why: 'it exited with 127' }) });
   await sched.create({ text: 'Triage', title: 'Watch Sentry', cron: '*/5 * * * *', check: 'sentry-new-issues' });
@@ -117,6 +160,22 @@ test('runCheck: runs in the folder with a state file, keeps what it prints, and 
   assert.equal(slow.ok, false);
   assert.match((slow as { why: string }).why, /longer than/);
   assert.deepEqual(checkOutcome({ ok: true, output: '' }), { skip: 'Its check found nothing new.' });
+});
+
+// On a Mac, setTimeout runs on through sleep: a check begun in a dark wake
+// timed out on waking without having had its time (red-watch, 7 Dec 2026).
+test('runCheck: time the Mac slept mid-check does not count toward its timeout', async () => {
+  const home = tmpDir();
+  const cwd = tmpDir('tb-check-cwd-');
+  // Every moment since it started was sleep, so it never runs out of awake time.
+  const start = performance.now();
+  const clock = { now: () => performance.now(), slept: () => performance.now() - start };
+  markCheckRunning(home, 'abc', 1000, 300);
+  const r = await runCheck({ command: `${sleepCommand(0.45)}; echo done`, cwd, home, scheduleId: 'abc', timeoutMs: 300, clock });
+  // Its running marker moved on too, so another runner doesn't take it as over.
+  const marker = JSON.parse(fs.readFileSync(path.join(home, 'schedule-checks', 'abc.running.json'), 'utf8'));
+  assert.ok(marker.at >= 1000 + 250, `marker at ${marker.at}`);
+  assert.deepEqual(r, { ok: true, output: 'done' });
 });
 
 // A check that keeps state reports each thing once, so what it printed has

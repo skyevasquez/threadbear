@@ -306,6 +306,33 @@ public enum Turns {
         messages.last { $0.role != .note && ($0.role != .tool || isStep($0)) }
     }
 
+    /// When the turn still going started, for "Bear with me · 12s": its
+    /// first row, back past its own messages and Mike's steers (rows of one
+    /// turn share its `turn`), stopping at Mike's message that started it.
+    /// Nil when the last row (past a login's or hibernation's note) is a
+    /// reply (a turn the agent started by itself that has written nothing
+    /// yet) or the time can't be right, so the line counts from when the
+    /// phone saw it. It counted only that way till 9 Dec, so opening a thread
+    /// long into a turn said "14s". Only the live page (phone:messages) will
+    /// do: phone:thread's rows have no `summary` or `turn`.
+    public static func liveStart(_ messages: [PhoneMessage], now: Date = .now) -> Date? {
+        guard var i = messages.lastIndex(where: { $0.role != .note }), !messages[i].summary else { return nil }
+        while i > 0 {
+            let cur = messages[i], prev = messages[i - 1]
+            if let a = cur.turn, let b = prev.turn {
+                if a != b { break }
+            } else if (cur.role == .user && cur.origin != "runner") || prev.summary {
+                break
+            }
+            i -= 1
+        }
+        let start = messages[i].at
+        // Not a week old, as the Mac's juice::turn_start, nor ahead of this
+        // phone's clock (a runner's ahead would hold the count at 0s).
+        guard start <= now, start >= now.addingTimeInterval(-7 * 24 * 3600) else { return nil }
+        return start
+    }
+
     /// A step of work: a tool call outside Threadbear's own tools and
     /// ToolSearch (which say nothing Mike has to read), or a message sent
     /// into the turn.
@@ -376,9 +403,6 @@ public struct PhoneAsk: Codable, Sendable, Hashable {
         return note.isEmpty ? nil : note
     }
 
-    /// Whether any option says what it does: the card then draws rows, as the Mac does.
-    public var hasNotes: Bool { (0..<choices.count).contains { note($0) != nil } }
-
     /// The agent's pick, as a Convex number: one that isn't a whole index
     /// is none (Int(_:) of 1e100 traps).
     public var suggestedIndex: Int? { suggested.flatMap { $0.wholeCount() } }
@@ -445,6 +469,17 @@ public struct AskAnswer: Codable, Sendable, Hashable {
         let more = extra.trimmingCharacters(in: .whitespacesAndNewlines)
         if !more.isEmpty { body += (body.isEmpty ? "" : "\n\n") + more }
         return body
+    }
+
+    /// A follow-up row as its words: each Markdown link as its words (the
+    /// Mac draws a PR, thread or task link as a chip), never the raw
+    /// `[words](address)`. Escaped brackets in the words come back.
+    public static func linkWords(_ text: String) -> String {
+        guard text.contains("](") else { return text }
+        let link = /!?\[((?:\\.|[^\]\\\n])*)\]\([^)\s]*\)/
+        return text.replacing(link) { match in
+            String(match.1).replacing("\\[", with: "[").replacing("\\]", with: "]")
+        }
     }
 
     /// The picked asks as answers, in the card's order.

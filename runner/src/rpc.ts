@@ -1,6 +1,6 @@
 // WebSocket JSON-RPC 2.0 server at ws://127.0.0.1:<port>/rpc.
 import type { YearTokenParams } from './year-token-maker.ts';
-import { EXPERIMENTS, experimentOn } from './experiments.ts';
+import { helloExperiments } from './experiments.ts';
 import http from 'node:http';
 import crypto from 'node:crypto';
 import type { Duplex } from 'node:stream';
@@ -9,7 +9,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 import type { Runner, Notification, CliControl } from './runner.ts';
 import type { Logger } from './log.ts';
 import { AGENT_MESSAGE_PREFIX, ARCHIVE_VERDICTS, UNARCHIVE_VERDICTS, CLI_POLICIES, EFFORT_LEVELS, ErrorCode, PROVIDERS, RpcError, isEffortLevel, isPermissionMode, isProvider } from './protocol.ts';
-import type { AskViews } from './rule-cards.ts';
+import { askRuleOf, type AskViews } from './rule-cards.ts';
 import type { Account, ArchiveVerdict, UnarchiveVerdict, ApprovalDecision, AskAnswer, CliPolicy, EffortLevel, ImageRef, PermissionMode, Provider, ShareAccess, ThreadStartedBy, ThreadSummary } from './protocol.ts';
 import { MAX_BYLINE } from './needs.ts';
 import { isMoved, mergeSummaries, type Bucket } from './handover.ts';
@@ -19,7 +19,7 @@ import { ForeignPeer, type PeerCaller, type PeerSocket } from './peer.ts';
 import { cutSafely } from './safe-cut.ts';
 import { wellFormedJson } from './well-formed-json.ts';
 import { unsupportedResetMessage } from './reset-hint.ts';
-import { fetchPr, fetchPrFiles, forgetStates, parsePrUrl, prAct, prStates, prStatus, type PrAction, type PrRef } from './github-pr.ts';
+import { fetchPr, fetchPrFiles, forgetStates, listRepoPrs, parsePrUrl, prAct, prStates, prStatus, type PrAction, type PrRef } from './github-pr.ts';
 
 type Conn = {
   id: number;
@@ -55,7 +55,6 @@ type Conn = {
   owner?: boolean;
   ownerPids?: number[];
   drainHelloSeen?: boolean;
-  projectWaitReports?: true;
   // While the process lookup runs, frames wait here so a request can't get
   // ahead of it (a stolen token's first request, say).
   identifying?: Promise<void>;
@@ -118,6 +117,7 @@ export const THREAD_METHODS = new Set([
   'threads.commands',
   'threads.contextUsage',
   'threads.explain',
+  'threads.editWatch',
   'threads.hibernateWhen',
   'threads.removeHighlight',
   'threads.panelShown',
@@ -133,6 +133,7 @@ export const THREAD_METHODS = new Set([
   'panels.convexDeployments',
   'panels.convexLogin',
   'actions.run',
+  'threads.land',
   'patches.trust',
   'patches.untrust',
   'threads.subagent',
@@ -576,20 +577,17 @@ export class RpcServer {
 
   private broadcast(n: Notification): void {
     const msg = JSON.stringify({ jsonrpc: '2.0', method: n.method, params: n.params });
-    const withPending = n.method === 'thread.event' && n.projectWaitPending
-      ? JSON.stringify({ jsonrpc: '2.0', method: n.method, params: { ...n.params, projectWaitPending: true } })
-      : undefined;
     const transient = n.method === 'thread.event' && n.params.event.type.endsWith('.delta');
     for (const c of [...this.conns]) {
       // Not while the process lookup runs, nor after it refused (Gemini's
       // review of finding 175): it hasn't been placed yet.
       if (!c.authed || c.identifying || c.dropped || c.ws.readyState !== WebSocket.OPEN) continue;
       if (n.method === 'thread.event' && !c.subs.has(n.params.threadId)) continue;
-      if (n.method === 'drain.projectWait' && (!c.projectWaitReports || !c.subs.has(n.params.threadId))) continue;
-      // Which page's Data view is open, and when its rows change: the app's
-      // and tb's business, not an agent's.
-      if (n.method === 'artifacts.dataChanged' && c.owner !== true) continue;
-      this.write(c, c.projectWaitReports && withPending ? withPending : msg, transient);
+      // Which page's Data view is open, its rows, visitor access requests and
+      // the Live pages list (files from every thread): the app's and tb's
+      // business, not an agent's.
+      if ((n.method === 'artifacts.dataChanged' || n.method === 'artifacts.accessRequests' || n.method === 'artifacts.visibilityChanged' || n.method === 'artifacts.updated') && c.owner !== true) continue;
+      this.write(c, msg, transient);
     }
   }
 
@@ -803,6 +801,15 @@ export class RpcServer {
   // its live stream happen in the same tick and nothing can slip between.
   private dispatch(conn: Conn, method: string, p: Record<string, unknown>): unknown {
     const r = this.opts.runner;
+    if (method === 'threads.create' || method === 'threads.send') {
+      const local = p.runnerId == null && p.serviceId === undefined && !p.notOwner && !p.startedBy && !p.origin && !p.sender;
+      if (p.fastOnce !== undefined && (!local || (p.fastOnce !== 'claude' && p.fastOnce !== 'codex'))) {
+        throw bad('Send fast once needs a local message from the user and a supported provider.');
+      }
+      if (p.persistentOnce !== undefined && (!local || p.persistentOnce !== true || p.fastOnce !== undefined)) {
+        throw bad('Persistent mode needs a local message from the user without Fast mode.');
+      }
+    }
     // A local tool needs to know whether its handoff can reach the Mac app.
     // Check on the primary, before forwarding to the runner owning the thread.
     if (method === 'threads.showPanel' && !this.opts.onlyOwn) {
@@ -816,6 +823,13 @@ export class RpcServer {
     // -32030 for one it let go, which the primary acts on.
     if (tid !== undefined && SHOWN_ON_METHODS.has(method) && !this.opts.onlyOwn) this.mustReachShown(tid, p.runnerId);
     if (tid !== undefined && THREAD_METHODS.has(method) && !r.has(tid)) {
+      // A send passed on from here (to a draining runner or another Mac) is
+      // checked against its sender first: neither of those knows this
+      // runner's threads or its draining peers' (finding 226).
+      if (method === 'threads.send') {
+        const { sender } = optSender(p);
+        if (sender) r.checkSender(sender);
+      }
       if (this.opts.remote?.owns(tid)) return this.forward(conn, method, p, tid);
       if (this.opts.onlyOwn) throw new RpcError(ErrorCode.moved, 'This runner has handed that thread over to the new one.');
       if (this.opts.relay?.owns(tid)) {
@@ -861,8 +875,8 @@ export class RpcServer {
         // The experiments on here, for the app to show what's theirs (the
         // Move to menu). Read at each hello: a switch takes effect on the
         // app's next connect.
-        const experiments = EXPERIMENTS.filter((x) => experimentOn(r.cfg.home, x.id)).map((x) => x.id);
-        return { ...r.hello(), ...(updates ? { updates } : {}), experiments };
+        const experiments = helloExperiments(r.cfg.home);
+        return { ...r.hello(), supportsPersistentOnce: true, ...(updates ? { updates } : {}), experiments };
       }
       case 'threads.list': {
         // A bucket this runner doesn't know is left out, not refused: a
@@ -899,7 +913,10 @@ export class RpcServer {
           const beforeSend = typeof by === 'string' && creatorMode ? () => r.checkCreator(by, creatorMode) : undefined;
           // Named as a thread's words, so that runner holds them to the new
           // thread's mode as it starts (sync.ts, create; Daybreak finding 224).
-          const asked = typeof by === 'string' && creatorMode ? { ...p, text: `${AGENT_MESSAGE_PREFIX}${by.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64)} on the main Mac]\n\n${optString(p, 'text') ?? ''}` } : p;
+          // With the hold outside content has on it, should the gate's
+          // look have missed one (runner/outside.ts).
+          const held = typeof by === 'string' && r.has(by) ? r.get(by).outside?.source : undefined;
+          const asked = typeof by === 'string' && creatorMode ? { ...p, ...(held ? { outside: held } : {}), text: `${AGENT_MESSAGE_PREFIX}${by.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64)} on the main Mac]\n\n${optString(p, 'text') ?? ''}` } : p;
           return this.opts.relay.create(p.runnerId, asked, beforeSend).then((res) => {
             // Never one of this runner's own: its requests would come here.
             const id = (res as { thread?: { id?: unknown } }).thread?.id;
@@ -913,6 +930,7 @@ export class RpcServer {
         // (taken out 16 Nov 2026), and it mustn't start outside one.
         if (p.confined === true) throw bad("This asks for a thread shut in a sandbox, which Threadbear no longer has, so it wasn't started.");
         return r.createAfterModelProbe({
+          ...oneTurnOptions(p),
           text: optString(p, 'text') ?? '',
           images: optImages(p),
           cwd: optString(p, 'cwd'),
@@ -935,6 +953,9 @@ export class RpcServer {
           ...optProjectIds(p),
           // A CLI this connection had started ahead of it (threads.warm).
           ...(typeof p.warmId === 'string' ? { warmId: p.warmId } : {}),
+          // Started by a thread outside content holds back, on a draining
+          // runner: it starts held back too (runner/outside.ts). Only ever lowers.
+          ...(typeof p.outside === 'string' && p.outside ? { outside: p.outside.slice(0, 40) } : {}),
         });
       }
       // A CLI started ahead of the new thread the app is writing
@@ -975,8 +996,10 @@ export class RpcServer {
       case 'buttons.press':
         return r.pressButton(reqString(p, 'threadId'), reqString(p, 'buttonId'));
       case 'threads.send':
-        // `ceiling`: set by the RPC gate for a thread's own key (runner/ceiling.ts).
-        return r.send(reqString(p, 'threadId'), optString(p, 'text') ?? '', optImages(p) ?? [], { ...optAnswers(p), ...optAskViews(p), ...optSendOrigin(p), ...(isPermissionMode(p.ceiling) ? { ceiling: p.ceiling } : {}) });
+        // `ceiling`: set by the RPC gate for a thread's own key (runner/ceiling.ts),
+        // as are `notOwner` (it's not Mike's) and `outside` (the sender is
+        // held back by outside content, so the receiver is too: runner/outside.ts).
+        return r.send(reqString(p, 'threadId'), optString(p, 'text') ?? '', optImages(p) ?? [], { ...oneTurnOptions(p), ...optAnswers(p), ...optAskViews(p), ...optSendOrigin(p), ...(isPermissionMode(p.ceiling) ? { ceiling: p.ceiling } : {}), ...(p.notOwner === true ? { notOwner: true as const } : {}), ...(typeof p.outside === 'string' && p.outside ? { outside: p.outside.slice(0, 40) } : {}), ...optSender(p) });
       case 'threads.edit':
         return r.editMessage(reqString(p, 'threadId'), reqNumber(p, 'seq'), optString(p, 'text') ?? '', optImages(p) ?? [], { stopBackground: p.stopBackground === true });
       case 'threads.interrupt':
@@ -993,6 +1016,7 @@ export class RpcServer {
         if (p.cwd !== undefined) upd.cwd = reqString(p, 'cwd');
         if (p.accountId !== undefined) upd.accountId = reqString(p, 'accountId');
         if (p.poolId !== undefined) upd.poolId = p.poolId === null ? null : reqString(p, 'poolId');
+        if (p.wakeOnEmptyInbox === true) upd.wakeOnEmptyInbox = true;
         // Passed on from a thread's key (rpc-gate) or a draining runner. An
         // older one says an agent's move as `unconfine: false` (the sandbox
         // experiment's, taken out 16 Nov 2026), which still counts.
@@ -1004,11 +1028,15 @@ export class RpcServer {
         if (p.model !== undefined) upd.model = p.model === null ? null : reqString(p, 'model');
         if (p.effort !== undefined) upd.effort = p.effort === null ? null : optEffort(p);
         if (p.permissionMode !== undefined) upd.permissionMode = optMode(p);
+        if (typeof p.liftOutsideSince === 'string' && p.liftOutsideSince) upd.liftOutsideSince = p.liftOutsideSince;
         if (p.snoozedUntil !== undefined) upd.snoozedUntil = p.snoozedUntil === null ? null : reqString(p, 'snoozedUntil');
         if (p.archived !== undefined) {
           if (typeof p.archived !== 'boolean') throw bad('archived must be a boolean');
           upd.archived = p.archived;
         }
+        // Why, for the note an archive or unarchive leaves (update_thread
+        // names the thread that did it), as a draining runner passes it on.
+        if (typeof p.why === 'string' && p.why.trim()) upd.why = p.why.trim().slice(0, 300);
         if (p.archivedBy !== undefined) {
           if (p.archivedBy !== 'mike' && p.archivedBy !== 'agent' && p.archivedBy !== 'threadbear') throw bad('archivedBy must be "mike", "agent" or "threadbear"');
           upd.archivedBy = p.archivedBy;
@@ -1100,6 +1128,8 @@ export class RpcServer {
           accountId: p.accountId === undefined ? undefined : reqString(p, 'accountId'),
           permissionMode: optMode(p),
         });
+      case 'threads.editWatch':
+        return { thread: r.editWatch(reqString(p, 'threadId'), reqString(p, 'id'), reqString(p, 'action'), p.indices) };
       case 'threads.hibernateWhen':
         return r.hibernateWhen({ threadId: reqString(p, 'threadId'), said: reqString(p, 'said') });
       case 'threads.removeHighlight':
@@ -1203,6 +1233,19 @@ export class RpcServer {
         return r.untrustPatches(reqString(p, 'threadId'), reqString(p, 'file'));
       case 'actions.run':
         return r.runAction(reqString(p, 'threadId'), reqString(p, 'actionId'));
+      case 'threads.land': {
+        if (this.opts.onlyOwn) {
+          throw new RpcError(ErrorCode.other, 'This runner is handing over to a new release; run tb land again once handover finishes, or click Land.');
+        }
+        const threadId = reqString(p, 'threadId');
+        const commit = reqString(p, 'commit');
+        const allowFormat = optString(p, 'allowFormat');
+        const ac = new AbortController();
+        const onClose = () => ac.abort();
+        conn.ws.once('close', onClose);
+        return r.requestLand(threadId, { commit, full: p.full === true, ...(allowFormat ? { allowFormat } : {}) }, ac.signal)
+          .finally(() => conn.ws.off('close', onClose));
+      }
       // Mike's click on the limit box, a Usage row or a login list; never a
       // thread's (rpc-gate refuses it). With another runner's runnerId, the
       // same subscription here if this runner has it, else through Convex.
@@ -1213,6 +1256,9 @@ export class RpcServer {
       // The Usage panel's Find work for it; never a thread's (rpc-gate).
       case 'accounts.findWork':
         return r.findWork(reqString(p, 'accountId'));
+      case 'accounts.refreshModels':
+        r.refreshPickerModels();
+        return {};
       // The app's, after its Sign in… (never a thread's: the gate refuses it).
       case 'accounts.recheck':
         return r.recheckAccounts(optString(p, 'accountId'));
@@ -1245,6 +1291,12 @@ export class RpcServer {
       case 'github.prStatus': {
         if (!Array.isArray(p.urls) || p.urls.some((u) => typeof u !== 'string')) throw bad('urls must be an array of strings');
         return ghCall(async () => ({ prs: await prStatus(p.urls as string[]) }));
+      }
+      case 'github.repoPrs': {
+        if (!Array.isArray(p.folders) || p.folders.some((f) => typeof f !== 'string')) throw bad('folders must be an array of strings');
+        const state = p.state === 'all' ? 'all' : 'open';
+        const force = p.force === true;
+        return ghCall(() => listRepoPrs(p.folders as string[], { state, force }));
       }
       // A PR's auto-fix wand (runner/pr-watch.ts).
       case 'prWatch.set': {
@@ -1308,10 +1360,7 @@ export class RpcServer {
           return this.opts.relay.logins(reqString(p, 'runnerId'));
         }
         const methods = this.opts.methods;
-        if (methods && Object.hasOwn(methods, method)) {
-          if (method === 'drain.hello' && this.opts.onlyOwn && conn.owner && p.projectWaitReports === true) conn.projectWaitReports = true;
-          return methods[method](p);
-        }
+        if (methods && Object.hasOwn(methods, method)) return methods[method](p);
         throw new RpcError(ErrorCode.methodNotFound, `Unknown method ${method}`);
       }
     }
@@ -1453,6 +1502,24 @@ function optSendOrigin(p: Record<string, unknown>): { origin?: 'phone' | 'runner
   return { origin: 'runner', ...(why ? { wakeReason: why } : {}) };
 }
 
+// threads.send's `sender` (runner.ts SendOptions): a sender's mode only
+// ever makes a send more likely to be refused, so any caller may pass one.
+function optSender(p: Record<string, unknown>): { sender?: { threadId: string; mode: PermissionMode } } {
+  const v = p.sender as { threadId?: unknown; mode?: unknown } | undefined;
+  return v && typeof v.threadId === 'string' && v.threadId && isPermissionMode(v.mode) ? { sender: { threadId: v.threadId, mode: v.mode } } : {};
+}
+
+function oneTurnOptions(p: Record<string, unknown>): { fastOnce?: 'claude' | 'codex'; persistentOnce?: true } {
+  if (p.persistentOnce === true) return { persistentOnce: true };
+  return p.fastOnce === 'claude' || p.fastOnce === 'codex' ? { fastOnce: p.fastOnce } : {};
+}
+
+// The longest words an answer names its ask by: an agent's ask is 500 at
+// most (needs.ts), a rule card's the rule whole (rule-cards.ts MAX_QUESTION
+// and its note of how many more wait). Cut shorter, an answer to a long
+// rule's card would match no ask and do nothing.
+const MAX_ANSWER_ACTION = 2000;
+
 // threads.send's answers (Needs you, Answering): short, and only for the
 // app to show, so anything malformed is refused rather than half kept.
 function optAnswers(p: Record<string, unknown>): { answers?: AskAnswer[] } {
@@ -1462,7 +1529,11 @@ function optAnswers(p: Record<string, unknown>): { answers?: AskAnswer[] } {
   const answers = v.map((x) => {
     const r = (x ?? {}) as Record<string, unknown>;
     if (typeof r.action !== 'string' || typeof r.answer !== 'string') throw bad('each answer needs an action and an answer');
-    return { action: r.action.slice(0, 500), answer: r.answer.slice(0, 4000) };
+    // The parts of a rule card the app drew, as it has them: checked by the runner, so kept as given (bad ones match nothing).
+    const rule = r.rule === undefined || r.rule === null ? {} : { rule: askRuleOf(r.rule) ?? { title: '' } };
+    // The buttons it drew, likewise: anything but a short list of text matches no card's.
+    const options = r.options === undefined || r.options === null ? {} : { options: Array.isArray(r.options) && r.options.length <= 10 && r.options.every((o) => typeof o === 'string' && o.length <= 500) ? (r.options as string[]) : [''] };
+    return { action: r.action.slice(0, MAX_ANSWER_ACTION), answer: r.answer.slice(0, 4000), ...options, ...rule, ...(r.extras === true ? { extras: true as const } : {}) };
   });
   return answers.length ? { answers } : {};
 }
@@ -1472,7 +1543,7 @@ function optAnswers(p: Record<string, unknown>): { answers?: AskAnswer[] } {
 function optAskViews(p: Record<string, unknown>): { askViews?: AskViews } {
   const v = p.askViews;
   if (!v || typeof v !== 'object') return {};
-  const list = (x: unknown) => (Array.isArray(x) ? x.filter((s): s is string => typeof s === 'string').slice(0, 20).map((s) => s.slice(0, 500)) : undefined);
+  const list = (x: unknown) => (Array.isArray(x) ? x.filter((s): s is string => typeof s === 'string').slice(0, 20).map((s) => s.slice(0, MAX_ANSWER_ACTION)) : undefined);
   const { partial, unclear } = v as Record<string, unknown>;
   const views: AskViews = { ...(list(partial)?.length ? { partial: list(partial) } : {}), ...(list(unclear)?.length ? { unclear: list(unclear) } : {}) };
   return views.partial || views.unclear ? { askViews: views } : {};

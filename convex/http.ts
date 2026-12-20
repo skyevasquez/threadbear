@@ -1,31 +1,32 @@
-// The website's HTTP routes (docs/website.md). Everything is the static
-// site from the static-hosting component, except a shared thread's page,
-// /s/<slug>, which is the same index.html with that thread's title, the
-// start of its last reply and its first picture in the meta tags, so a
-// link pasted into Slack, X or iMessage unfurls as the thread rather than
-// as plain "Threadbear". Link-preview bots don't run the page's script, so
-// the tags have to be in the HTML itself.
+// Link previews for shared threads and public Live pages have to be in
+// the outer HTML. Chat clients don't run the app or open the page's iframe.
 import { httpRouter } from 'convex/server';
 import { registerStaticRoutes } from '@convex-dev/static-hosting';
 import { components, internal } from './_generated/api';
-import { httpAction } from './_generated/server';
+import { httpAction, type ActionCtx } from './_generated/server';
 import type { Id } from './_generated/dataModel';
 import { MAX_RUNNER_UPLOAD_BYTES } from './sync';
 import { PHONE_UPLOADS } from './phone';
 import { takeUpload } from './uploads';
 import { safeDecode, withCard } from './shareCard';
 import { promoteRoute } from './boxImage';
+import { capture, TASK_CAPTURE_PATH } from './taskCapture';
 import { cappedJson } from './httpJson';
+import { readPreviewText } from './livePagePreview';
+import { READ_SAMPLE } from './artifacts';
 import { validateRowData } from '../runner/src/artifact-tables';
 import {
   ARTIFACT_AUTH_PATH,
   ARTIFACT_PATH,
   ARTIFACT_SLUG,
+  artifactAccessRequestSlug,
+  artifactAccessStatusSlug,
   artifactDataSlug,
   artifactPage,
   artifactSlug,
   artifactTicketCookie,
   clearArtifactTicketCookie,
+  DATA_BRIDGE_LIMITS,
   privateArtifactGate,
   readArtifactTicket,
 } from './artifactPage';
@@ -50,7 +51,10 @@ http.route({
     if (body === 'tooBig') return deny(413);
     const slug = typeof body?.slug === 'string' && ARTIFACT_SLUG.test(body.slug) ? body.slug : null;
     if (!slug) return deny(400);
-    const issued = await ctx.runMutation(internal.sync.issueArtifactView, { token, slug });
+    const issued = await ctx.runMutation(internal.sync.issueArtifactView, { token, slug, source: requestSource(request) });
+    if (!issued.ok && issued.status === 429) {
+      return new Response(null, { status: 429, headers: { 'Cache-Control': 'no-store', 'Retry-After': String(Math.max(1, Math.ceil(issued.retryAfterMs / 1000))) } });
+    }
     if (!issued.ok) return deny(issued.status);
     const url = new URL(request.url);
     return new Response(null, {
@@ -63,11 +67,58 @@ http.route({
   }),
 });
 
+// On the hosted site a .png suffix changes no-store to a four-hour
+// browser cache lifetime. Keep the URL extensionless so revocation works.
+const PREVIEW_SUFFIX = '/card';
+const OLD_PREVIEW_SUFFIX = '/card.png';
+
+async function servePreview(ctx: ActionCtx, url: URL): Promise<Response> {
+  const missing = () => new Response(null, { status: 404, headers: { 'Cache-Control': 'no-store' } });
+  const legacy = url.pathname.endsWith(OLD_PREVIEW_SUFFIX);
+  const slug = artifactSlug(url.pathname.slice(0, -(legacy ? OLD_PREVIEW_SUFFIX : PREVIEW_SUFFIX).length));
+  const revision = url.searchParams.get('v');
+  if (!slug || !revision || !/^\d{1,15}$/.test(revision)) return missing();
+  const key = { slug, version: Number(revision) };
+  const source = await ctx.runQuery(internal.artifacts.readPreview, key);
+  if (!source) return missing();
+  // Chat apps may have saved the first version of the image URL.
+  if (legacy) return new Response(null, { status: 302, headers: {
+    Location: `${ARTIFACT_PATH}${slug}${PREVIEW_SUFFIX}?v=${revision}`, 'Cache-Control': 'no-store',
+  } });
+  let png: ArrayBuffer;
+  if (source.png) png = source.png;
+  else {
+    const body = source.storageId ? await ctx.storage.get(source.storageId) : source.html;
+    if (!body) return missing();
+    const text = await readPreviewText(body, source.title);
+    png = await ctx.runAction(internal.renderPreview.renderPreviewImage, text);
+    if (!await ctx.runMutation(internal.artifacts.savePreview, { ...key, png })) return missing();
+  }
+  return new Response(png, { headers: {
+    'Content-Type': 'image/png', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
+  } });
+}
+
 http.route({
   pathPrefix: ARTIFACT_PATH,
   method: 'GET',
   handler: httpAction(async (ctx, request) => {
     const url = new URL(request.url);
+    if (url.pathname.endsWith(PREVIEW_SUFFIX) || url.pathname.endsWith(OLD_PREVIEW_SUFFIX)) return servePreview(ctx, url);
+    const statusSlug = artifactAccessStatusSlug(url.pathname);
+    if (statusSlug) {
+      const status = await ctx.runQuery(internal.sync.artifactAccessStatus, { slug: statusSlug });
+      if (!status.exists) {
+        return new Response(JSON.stringify({ ok: false }), {
+          status: 404,
+          headers: { 'Cache-Control': 'no-store', 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff' },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true, public: status.isPublic }), {
+        status: 200,
+        headers: { 'Cache-Control': 'no-store', 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff' },
+      });
+    }
     const slug = artifactSlug(url.pathname);
     if (!slug) return artifactPage(null);
     const artifact = await ctx.runQuery(internal.sync.hostedArtifact, { slug });
@@ -95,16 +146,24 @@ http.route({
     const body = artifact.storageId
       ? await ctx.storage.get(artifact.storageId)
       : artifact.html ?? null;
-    if (!artifact.hasTables) return artifactPage(body, clearHeader, artifact.title);
-    const tables = await ctx.runQuery(internal.sync.artifactTablesForViewer, { slug });
     const origin = `${isSecureRequest(request, url) ? 'https' : 'http'}://${url.host}`;
+    const canonical = new URL(ARTIFACT_PATH + slug, origin);
+    const preview = body && artifact.visibility === 'public' && !wantsOwner
+      ? {
+          ...await readPreviewText(body, artifact.title),
+          url: canonical,
+          image: `${canonical.href}${PREVIEW_SUFFIX}?v=${artifact.previewVersion ?? 0}`,
+        }
+      : undefined;
+    if (!artifact.hasTables) return artifactPage(body, clearHeader, artifact.title, undefined, preview);
+    const tables = await ctx.runQuery(internal.sync.artifactTablesForViewer, { slug });
     const owner = dataToken !== undefined;
     return artifactPage(body, clearHeader, artifact.title, {
       endpoint: `${origin}${ARTIFACT_PATH}${slug}/data`,
       mode: owner ? 'owner' : 'public',
       tables: owner ? tables : tables.filter((t) => t.access !== 'owner'),
       ...(owner ? { ownerToken: dataToken } : { ownerSignInUrl: `${ARTIFACT_PATH}${slug}?owner=1` }),
-    });
+    }, preview);
   }),
 });
 
@@ -118,7 +177,7 @@ const ARTIFACT_DATA_CORS = {
   'Access-Control-Max-Age': '600',
   'Cache-Control': 'no-store',
 } as const;
-const ARTIFACT_DATA_MAX_BODY = 32 * 1024;
+const ARTIFACT_DATA_MAX_BODY = DATA_BRIDGE_LIMITS.maxBytes;
 
 function artifactDataJson(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -181,11 +240,82 @@ http.route({
   }),
 });
 
+// Count visitors together unless the deployment has a replacing proxy.
+// Read deployment configuration only. The request URL may use a custom domain.
+export function requestSource(request: Request, env: Record<string, string | undefined> = process.env): string {
+  const cloud = /^https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)?\.convex\.cloud\/?$/i.test(env.CONVEX_CLOUD_URL ?? '');
+  if (!cloud && env.ARTIFACT_TRUST_PROXY !== '1') return '';
+  const first = (request.headers.get('x-forwarded-for') ?? '').split(',').map((part) => part.trim()).find((part) => part !== '') ?? '';
+  return sourcePrefix(first).slice(0, 64);
+}
+
+function sourcePrefix(address: string): string {
+  let ip = address.replace(/^\[|\](?::\d+)?$/g, '').replace(/%.*$/, '').toLowerCase();
+  if (!ip.includes(':')) return ip;
+  // A dotted IPv4 tail (::ffff:198.51.100.2) as the two groups it stands for.
+  const dotted = /^(.*:)(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  if (dotted) {
+    const b = dotted.slice(2).map(Number);
+    if (b.some((n) => n > 255)) return ip;
+    ip = `${dotted[1]}${((b[0]! << 8) | b[1]!).toString(16)}:${((b[2]! << 8) | b[3]!).toString(16)}`;
+  }
+  const halves = ip.split('::');
+  if (halves.length > 2) return ip;
+  const head = halves[0] ? halves[0].split(':') : [];
+  const tail = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = 8 - head.length - tail.length;
+  if (halves.length === 2 ? missing < 1 : missing !== 0) return ip;
+  const groups = [...head, ...Array<string>(halves.length === 2 ? missing : 0).fill('0'), ...tail];
+  if (!groups.every((g) => /^[0-9a-f]{1,4}$/.test(g))) return ip;
+  const words = groups.map((g) => parseInt(g, 16));
+  if (words.slice(0, 5).every((w) => w === 0) && words[5] === 0xffff) return [words[6]! >> 8, words[6]! & 0xff, words[7]! >> 8, words[7]! & 0xff].join('.');
+  return `${words.slice(0, 3).map((w) => w.toString(16)).join(':')}:${(words[3]! & 0xff00).toString(16)}::/56`;
+}
+
 http.route({
   pathPrefix: ARTIFACT_PATH,
   method: 'POST',
   handler: httpAction(async (ctx, request) => {
-    const slug = artifactDataSlug(new URL(request.url).pathname);
+    const reqUrl = new URL(request.url);
+    const pathname = reqUrl.pathname;
+    const accessSlug = artifactAccessRequestSlug(pathname);
+    if (accessSlug) {
+      const accessHeaders = { 'Cache-Control': 'no-store', 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff' };
+      const contentType = (request.headers.get('content-type') ?? '').split(';')[0]?.trim().toLowerCase();
+      if (contentType !== 'application/json') {
+        return new Response(JSON.stringify({ ok: false, error: 'Unsupported media type.' }), { status: 415, headers: accessHeaders });
+      }
+      const fetchSite = (request.headers.get('sec-fetch-site') ?? '').trim().toLowerCase();
+      if (fetchSite && fetchSite !== 'same-origin') {
+        return new Response(JSON.stringify({ ok: false, error: 'Cross-site requests are not allowed.' }), { status: 403, headers: accessHeaders });
+      }
+      const origin = request.headers.get('origin');
+      if (origin !== null) {
+        let originHost: string | null = null;
+        try { originHost = new URL(origin).host; } catch {}
+        if (!originHost || originHost !== reqUrl.host) {
+          return new Response(JSON.stringify({ ok: false, error: 'Cross-origin requests are not allowed.' }), { status: 403, headers: accessHeaders });
+        }
+      }
+      const body = await cappedJson(request, 512);
+      if (body === 'tooBig') {
+        return new Response(JSON.stringify({ ok: false, error: 'Request is too large.' }), { status: 413, headers: accessHeaders });
+      }
+      if (body === null) {
+        return new Response(JSON.stringify({ ok: false, error: 'Invalid JSON request.' }), { status: 400, headers: accessHeaders });
+      }
+      const name = typeof body.name === 'string' ? body.name : undefined;
+      const res = await ctx.runMutation(internal.sync.requestArtifactAccess, {
+        slug: accessSlug,
+        ...(name !== undefined ? { name } : {}),
+        source: requestSource(request),
+      });
+      if (!res.ok) {
+        return new Response(JSON.stringify({ ok: false, error: res.error }), { status: res.status, headers: accessHeaders });
+      }
+      return new Response(JSON.stringify({ ok: true, status: res.state }), { status: 200, headers: accessHeaders });
+    }
+    const slug = artifactDataSlug(pathname);
     if (!slug) return artifactDataJson(404, { ok: false, error: 'Not found.' });
     const auth = request.headers.get('authorization');
     let token: string | undefined;
@@ -201,11 +331,21 @@ http.route({
     if (rowCheck && !rowCheck.ok) return artifactDataJson(400, { ok: false, error: rowCheck.error });
     const req = body ? parseArtifactDataRequest(body) : null;
     if (!req) return artifactDataJson(400, { ok: false, error: 'Invalid request.' });
-    const args = { slug, req, ...(token !== undefined ? { token } : {}) };
+    const args = { slug, req, source: requestSource(request), ...(token !== undefined ? { token } : {}) };
     try {
-      const res = req.op === 'tables' || req.op === 'list'
-        ? await ctx.runQuery(internal.sync.artifactDataHttpRead, args)
-        : await ctx.runMutation(internal.sync.artifactDataHttp, args);
+      let res;
+      if (req.op === 'tables' || req.op === 'list') {
+        res = await ctx.runQuery(internal.sync.artifactDataHttpRead, args);
+        // Reads are counted one in READ_SAMPLE (artifacts.ts), so most cost no write.
+        if (res.counted && Math.random() * READ_SAMPLE < 1) {
+          // A count lost to a busy moment only undercounts; the read stands.
+          try {
+            await ctx.runMutation(internal.sync.countArtifactRead, { slug, source: args.source, counted: res.counted });
+          } catch {}
+        }
+      } else {
+        res = await ctx.runMutation(internal.sync.artifactDataHttp, args);
+      }
       return artifactDataJson(res.status, res.ok ? { ok: true, result: res.result } : { ok: false, error: res.error });
     } catch {
       return artifactDataJson(500, { ok: false, error: 'Something went wrong. Try again.' });
@@ -312,7 +452,7 @@ http.route({
 // Actions OIDC token (boxImage.ts says what it checks).
 http.route({ path: '/box-image/promote', method: 'POST', handler: promoteRoute });
 
-// The three upload routes below take their one-use ticket the same way
+// The upload routes below take their one-use ticket the same way
 // (uploads.ts takeUpload): claimed before the body is read, the body read
 // no further than the cap, and a file the finish doesn't keep deleted.
 
@@ -327,6 +467,19 @@ http.route({
   method: 'POST',
   handler: httpAction(async (ctx, request) =>
     takeUpload(ctx, request, { maxBytes: MAX_RUNNER_UPLOAD_BYTES, claim: internal.sync.claimUpload, finish: internal.sync.finishUpload, refused: 'upload refused: a bad or used ticket, or a revoked key' }),
+  ),
+});
+
+// The archive's text files (archive:textUploadUrl hands out this URL with a
+// one-use ticket, to any key but a box's): stored here, recorded and counted
+// at their real size against the archive's own allowance and cap, never the
+// pictures' (archiveFiles.ts), and deleted after a day if no row names them.
+// 429: at the cap or over the allowance, try again later.
+http.route({
+  path: '/archive/upload',
+  method: 'POST',
+  handler: httpAction(async (ctx, request) =>
+    takeUpload(ctx, request, { maxBytes: MAX_RUNNER_UPLOAD_BYTES, claim: internal.archive.claimTextUpload, finish: internal.archive.finishTextUpload, refused: 'upload refused: a bad or used ticket, or a revoked key' }),
   ),
 });
 
@@ -354,6 +507,10 @@ http.route({
     takeUpload(ctx, request, { maxBytes: PHONE_UPLOADS.maxBytes, claim: internal.phone.claimPhoneUpload, finish: internal.phone.finishPhoneUpload, refused: 'upload refused: a bad or used ticket, or a revoked phone' }),
   ),
 });
+
+// A task from one of Mike's shortcuts, with a key that only adds tasks
+// (taskCapture.ts). Off unless the deployment has its env set.
+http.route({ path: TASK_CAPTURE_PATH, method: 'POST', handler: capture });
 
 // The site's own pages go out with NO_FRAMES too. registerStaticRoutes has
 // no option for headers, so it registers onto this stand-in router, which

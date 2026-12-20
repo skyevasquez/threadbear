@@ -95,6 +95,41 @@ Feature: The thread's bar, banners and notes
     When I press Escape
     Then the share popover is closed
 
+  # The popover opens under the share button, clear of the bar, so a click on
+  # the ... button beside it reaches it: drawn over the bar, it took that click
+  # and nothing happened (the fuzzing run, 10 Dec 2026).
+  @header.share @header.more
+  Scenario: The ... button opens its menu with the share popover up
+    When I open the thread "Compare account picker designs"
+    And I click the share button
+    Then the share popover is open
+    When I click "Anyone with the link" in the share popover
+    And I click the ... button
+    Then the share popover is closed
+    And exactly one context menu offers "Copy thread id"
+
+  # Next Inbox Thread with the ... menu up left the menu over the next thread,
+  # the keyboard gone to its message box, so Escape no longer closed it (the
+  # bug hunt, 11 Dec 2026).
+  @header.more
+  Scenario: The ... menu closes when a key opens another thread
+    When I open the first thread in the Inbox
+    And I click the ... button
+    Then a right-click menu is open
+    When I press "down" with "cmd,opt"
+    Then the second thread in the Inbox is open
+    And no right-click menu is open
+
+  # The press that closes it mustn't also open it again: the popover's
+  # press-outside closed it and the button's click that followed reopened it.
+  @header.share
+  Scenario: The share button closes its own popover
+    When I open the thread "Morning brief"
+    And I click the share button
+    Then the share popover is open
+    When I click the share button
+    Then the share popover is closed
+
   @banner.error
   Scenario: An error shows in a bar until it's dismissed
     When an error "Thread not found" happens
@@ -135,6 +170,24 @@ Feature: The thread's bar, banners and notes
     Then there's no Archived note
     And the "Archived" section lists "Morning brief"
 
+  @toast.archived
+  Scenario: Hibernating a thread shows the note too, and Undo wakes it
+    When I open the thread "Morning brief"
+    And I hibernate the thread "Morning brief" for 1 hour
+    Then the Hibernated note names "Morning brief"
+    When I press Undo on the Archived note
+    Then there's no Archived note
+    And the "Inbox" section lists "Morning brief"
+    And the open thread is "Morning brief"
+
+  @toast.archived
+  Scenario: Clicking the Hibernated note opens the thread in the Hibernating section
+    When I open the thread "Morning brief"
+    And I hibernate the thread "Morning brief" for 1 hour
+    And I click the Archived note
+    Then the open thread is "Morning brief"
+    And the "Hibernating" section lists "Morning brief"
+
   # ⌘Z outside a text box is bound on a Mac only: elsewhere it would be
   # Ctrl+Z, which a terminal panel needs for itself (window_menu.rs).
   @toast.archived @linux-pending @windows-pending
@@ -157,6 +210,15 @@ Feature: The thread's bar, banners and notes
     And the "Archived" section lists "Morning brief"
     When I press ⌘Z
     Then the "Inbox" section lists "Morning brief"
+
+  @toast.archived @linux-pending @windows-pending
+  Scenario: ⌘Z wakes the last thread hibernated, after its note has gone
+    When I open the thread "Morning brief"
+    And I hibernate the thread "Morning brief" for 1 hour
+    And I dismiss the Archived note
+    And I press ⌘Z
+    Then the "Inbox" section lists "Morning brief"
+    And the open thread is "Morning brief"
 
   @toast.archived
   Scenario: ⌘Z in a message box with words in it is for the words

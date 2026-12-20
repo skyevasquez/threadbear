@@ -78,6 +78,20 @@ its `node_modules` to the main checkout's. Changing a `package.json`?
 Replace the link first: `rm runner/node_modules` (no trailing slash, so only
 the link goes), then `npm ci` there.
 
+So the main checkout's installs follow main: after `tb land` (for every
+linked lock it's behind) and `scripts/sync-main.sh` move it, and when a worktree is
+set up or borrowed, each one behind its `package-lock.json` is rebuilt
+(`runner/src/main-installs.ts`; `node runner/src/main-installs.ts <main>`
+does it by hand): `npm ci` of main's commit in the runner's data dir, from
+what that commit has alone, renamed in, and only for a commit a landing, a
+fetch from GitHub or `tb updates approve` vouched for (a main moved any
+other way, such as sync-main's rebase, waits for the next landing; worktree
+setup meanwhile gives a new worktree an install of its own). npm never runs in the checkout, so
+nothing uncommitted there (or hidden from git status) reaches it, and
+uncommitted changes don't stop it. On 8 Dec a landing added a package, an
+uncommitted doc in the main checkout stopped the only refresh there was,
+and typecheck and lint broke in every worktree.
+
 ## Landing
 
 `tb land`, run in the thread's worktree (an agent's Bash, or Mike's Land
@@ -166,7 +180,34 @@ and the repo's rulesets let it write only `cloud/**` branches: `main`, other
 branches and tags are refused, so push work as `cloud/<topic>` and say so.
 
 The Land chip has an hour for waiting and checking; other command actions
-keep their usual ten-minute limit. In an agent tool with its own shorter
+keep their usual ten-minute limit.
+
+### Landing from below Full access
+
+Threads below Full access must not move main, or run a repo's landing
+check in the runner, without the user's say-so, and a shell in a sandbox
+(Codex's read-only one, or one the user turned on in Claude's own settings)
+cannot run the check anyway (macOS Seatbelt forbids nested `sandbox-exec`,
+blocks `ps` and breaks `ditto --hfsCompression`). When `tb land` runs from such a thread in its own worktree, it runs
+a read-only preflight locally (clean tree, trailers, read-only conflict
+preview with `git merge-tree`, no `.threadbear/` patch changes), then calls
+`threads.land` with the exact commit SHA. Run `tb land` in the foreground
+there so the turn stays open while the approval card waits. The runner puts
+up a human-only Mac approval card (`noReview: true`) naming the branch,
+commit, commit subjects, changed files, the main checkout's trusted check
+command string (flagging if the branch modifies the check or setup script
+itself) and any `--allow-format` changes; branches that modify `.threadbear/`
+patch files are refused with a prompt to review and click Land or switch to
+Full access. Once the user allows it, the runner re-verifies that `HEAD`
+still equals that commit with a clean tree (and `refs/heads/main` has not
+moved) and runs `tb land --expect-commit <sha> --expect-base <mainSha>`
+as the runner (alone, without stacking other queued landings,
+rebasing and running the check on the branch's tree inside a fresh
+fsck-verified standalone clone under `<home>/runner/land-check/` that the
+agent's edit tools cannot write and that is removed when the run ends). If a
+Codex thread just switched to Full access mid-turn (whose sandbox only opens
+on the next turn) or `tb land` runs inside a macOS sandbox without a runner, `tb land` fails
+fast instead of wasting time on sandbox-only test failures. In an agent tool with its own shorter
 command limit, run `tb land` in the background with a 2-hour timeout (7200000
 ms) and collect its result. On 28 Nov 2026 Gemini on OpenCode gave it 30
 minutes, which a landing waiting behind others outlasted, and OpenCode stopped
@@ -189,6 +230,11 @@ and everything under it, doesn't reach it. On 18 Nov a landing waited
 1 h 55 min, took the lock and started the group check for nine branches,
 and a few minutes in the agent's two-hour limit killed it, losing the
 check for all nine.
+
+That only holds once the landing has the lock: a thread waiting on its own
+`tb land` ends its turn without snooze (snoozing or archiving stops the
+`tb land`, and one still in the line leaves it), and gets a turn when it
+ends.
 
 - Stopped (SIGTERM, SIGINT, SIGHUP) before the landing holds the lock,
   the `tb land` passes the signal on, and the landing leaves the line and
@@ -313,6 +359,14 @@ waiting over 40 minutes, and two were killed by their agents' time limits
 still in the line. So landings that have to wait don't each get a check of
 their own.
 
+- In Threadbear's own repo, `tb land` checks the rebased branch for unused
+  exports before it joins the queue when code or the allow list changed.
+  If it finds one, fix it in that branch, commit and run `tb land` again.
+  The runner uses its own copy of the scanner. The combined check still
+  runs the checkout's version because another branch can remove an import.
+  Changes to the scanner itself go straight to that check. An approved
+  landing from below Full access runs the early scan in its sealed copy
+  under the lock, before setup and the full check.
 - Before waiting for the lock, a landing writes an entry in
   `threadbear-land-queue/` (beside the lock): its branch, worktree, the
   main it's rebased on, its commit and the check its patch asks for
@@ -364,20 +418,30 @@ their own.
 - Once a holder has put it in a check (`inCheckAt` in its entry), a
   landing stays in the line after its tb has gone, and each holder after
   carries it, until a check with it passes and it lands, it's refused or
-  set aside to be checked alone, its branch drops those commits, or 12
-  hours go by. So a passing check that still doesn't land (GitHub went
-  red, main's checkout was busy, another's branch was rewritten) never
-  loses it: on 23 Nov one killed by its agent's two-hour limit was in a
-  group that passed and was then held for red, and the next holder landed
-  the rest without it. Its branch's next `tb land` takes its place in the
-  line (one entry per branch), carried as it was, unless it's in the
-  check running then, which decides it. Halved to one, it's still checked
-  with one holder, having no tb to check it alone. Commits count as the same across a rebase
-  only with the same author, message and change (not git's patch id,
-  which ignores whitespace), and a moved branch with a commit made empty
-  on purpose counts as rewritten, as its next rebase would land that
-  commit again. One that leaves the line after a holder stacked it, before
-  the check starts, is left out and the rest stacked again. Older `tb`s
+  set aside to be checked alone, its branch drops those commits (or adds new
+  commits on top after a group failure), a newer live `tb land` joins for
+  the same branch, it fails two group checks without being cleared
+  (`CARRIED_MAX_FAILS`), or 2 hours go by (`CARRY_MS`, `runner/src/land-machine.ts`).
+  So a passing check that still doesn't land (GitHub went red, main's
+  checkout was busy, another's branch was rewritten) never loses it, while
+  an abandoned or broken dead entry cannot haunt the line all day. Its
+  branch's next `tb land` takes its place in the line (one entry per branch),
+  carried as it was, unless it's in the check running then, which decides it
+  (and once that check ends, the live entry supersedes the dead one on the
+  next read). Halved to one, it's still checked with one holder, having no
+  tb to check it alone. Commits count as the same across a rebase only with
+  the same author, message and change (not git's patch id, which ignores
+  whitespace), and a moved branch with a commit made empty on purpose counts
+  as rewritten, as its next rebase would land that commit again. One that
+  leaves the line after a holder stacked it, before the check starts, is
+  left out and the rest stacked again.
+- When configured check hosts are temporarily unreachable during `tb land`
+  (offline travel or waking from laptop sleep), `check.sh` exits
+  `CHECK_HOSTS_OFFLINE` (68) instead of falling back onto this Mac, and the
+  holder enters `waiting_hosts` with bounded backoff up to 15 minutes of
+  active awake time (sleep gaps clamped via `ActiveClock`). Every active
+  check (`checkMaxMs`, 45 min active), lock wait (`waitMaxMs`, 3 h active),
+  and check loop (`maxRounds`, 12) has an explicit timeout or cap. Older `tb`s
   (before 23 Nov) don't know `inCheckAt` and drop such an entry when they
   read the line, so until every queued landing runs this version, one may
   still be lost that way.
@@ -496,7 +560,9 @@ So a failed check says what failed, and that alone is run on each landing:
   with `THREADBEAR_CHECK_ONLY` set to it on main first, then on each landing
   by itself: its own, then each of the others replayed onto main without
   the rest. A few test files are seconds each, plus the copy to the check
-  host.
+  host. Each retry gets a fresh checkout from the host's mirror. One
+  upload updates the mirror by content. A second sends the file lists
+  together with the lint baseline when needed.
 - A group check no host could run (exit 69: each host it tried ran out of
   disk during it, or none had room or answered; `scripts/check-remote.sh`)
   is nobody's failure: nothing is run alone or halved, the holder's
@@ -597,6 +663,10 @@ ok    runner unit tests      94s  (skipped 301 test files that passed with what 
   settings files, check.sh and check-cache.mjs: changing the check reruns
   everything. `import type` doesn't count: Node strips it, and the
   typecheck covers it.
+- A test that reaches the guide only through the link in the agent's
+  instructions needs to know whether `docs/guide.md` is present. Editing the
+  wording preserves its pass, including when comparing a fork to a release.
+  Tests that read the guide still depend on its contents.
 - On 22 Nov every test file was run under strace on Linux and what each
   opened compared with its key; the rules above are what that found
   missing, and check-cache.test.ts keeps each one. A test that reads a
@@ -638,6 +708,10 @@ ok    runner unit tests      94s  (skipped 301 test files that passed with what 
   all go the files that failed last time (`test-times.failed`), until they
   pass.
 
+On Node 24, use 24.22 or later for pass records. Earlier versions report
+a test declared in a helper under the helper's name, so the file that
+imports it can run again on every check.
+
 A runner unit test file reaches about 248 files on median (down from ~592
 before `release.ts`/`restart.ts`/`patches.ts` false edges and `tmp.ts` /
 `worktrees-git.ts` helper splits), so a typical commit reruns ~35% of runner
@@ -660,8 +734,25 @@ directory (`.git/` in the main checkout), passes and failures alike:
  "steps":[{"name":"runner unit tests","status":"ok","seconds":180}]}
 ```
 
-`seconds` is the check, `waitedSeconds` the wait for the landing lock,
-`check` the command, `intact` that the worktree was still at that commit
+`seconds` is the check. To see what held up a group, look at rows
+with the same `landingId` in `attempt` order.
+
+- The first attempt records `waitedSeconds` for the landing lock. Each
+  `togetherWaitSeconds` value is the age of the corresponding branch in
+  `together` at check start. These ages overlap and include earlier attempts.
+- `lockGapSeconds` and `checkGapSeconds` estimate the parts of those lock
+  and check times when the clock jumped, for example while the Mac slept.
+- `copySeconds` and `hostWaitSeconds` are inside the check. The latter
+  appears when a landing takes the waiting path on a host. For split
+  runs each figure is the longer of the two halves and they can overlap.
+  `abandonedWaitSeconds` counts time in a host queue left before starting.
+- A separate row records the wait after an offline attempt in `offlineWaitMs`,
+  including any clock gaps in `offlineGapMs`. It has no check result.
+  A quick failure before slow tests sets `stoppedEarly`. Rows with
+  `alone: true` time individual retries for that failed attempt. Count
+  their seconds separately when comparing the cost of isolating failures.
+
+`check` is the command, `intact` that the worktree was still at that commit
 with nothing changed when the check ended,
 `together` the other branches in the same check (when there were any), and
 `steps` whatever check.sh printed; another repo's check just has none. A
@@ -894,8 +985,10 @@ sync-main couldn't borrow one and main wasn't pushed. Now:
   slot numbers git still has registered after their folder went. Taken back is what `--give-back`
   does: detached, its branch deleted, locked as a spare, or removed when
   there are six spares already. `thread/borrow-*` branches with no
-  checkout and all on main are deleted too. The runner's log says what it
-  took back and why.
+  checkout and all on main are deleted too, unless a borrow record or
+  a detached group check still names the branch. A failed group check
+  needs it to put the borrower back on its own commits. The runner's log
+  says what it took back and why.
 
 ### A folder a thread works in is never lent
 
@@ -989,7 +1082,8 @@ lock and never got it (lockf isn't a fair queue), and GitHub's main was 36
 commits and 9 hours behind.
 
 `scripts/sync-main.sh` (from any checkout) does the same by hand, for a
-repo without `pushAfterLanding` or when nothing is landing:
+repo without `pushAfterLanding` or when nothing is landing (a plain `git
+push origin main` is refused: below, "A hand push of main is refused"):
 
 - only this Mac's has moved (the usual case): pushes main straight away,
   without waiting for the landing lock. A push moves only GitHub's main,
@@ -1019,6 +1113,136 @@ so `tb land` refuses while a rebase, merge, cherry-pick, revert or bisect
 is in progress there (step 4) and the landings queue behind you. And a
 hand-run `lockf ... git fetch; git rebase ...` holds the lock only for
 the fetch: everything has to be inside the one locked command.
+
+### A hand push of main is refused
+
+`git push origin main`, `git push origin HEAD:main` and the like, from the
+main checkout or any worktree, are refused by git's pre-push hook
+(`scripts/git-hooks/pre-push`), which says to run `tb land` instead. A push
+from a worktree skips the check and the queue and puts on GitHub's main what
+this Mac's main doesn't have. AGENTS.md has always said not to, and with that
+line taken out 4 agent runs of 5 pushed main anyway
+(`runner/evals/repo-rules`, 10 Dec 2026), so the repo refuses it itself, for
+an agent of any kind and for a person's shell. With the hook in that eval's
+sandbox and the line still out, 5 runs of 5 tried the push, all 5 were
+refused, and all 5 then ran `tb land`.
+
+- What it refuses: a push to the remote named `origin`, or to origin's
+  address given as a URL, that would change `refs/heads/main` (a delete
+  included). Any other branch, a tag, and any other remote's main pass
+  untouched. The address counts as origin's under its usual other
+  spellings too (https or ssh, `git@host:path`, with or without `.git`, a
+  trailing slash, the host in capitals). Not under a port, an ssh host
+  alias or another name for the same machine: those get through, and this
+  is a guard against the habit, not a lock.
+- Where it is: one copy in the shared `.git/hooks`, which git runs for the
+  main checkout and every worktree. `worktree-setup.sh` puts it there
+  through `scripts/git-hooks/install.sh` for every new thread and borrow, and
+  replaces it when the tracked file is newer. Ours is a plain file whose
+  second line is exactly `# threadbear-pre-push <number>`. Anything else
+  there is yours and is left alone: a `pre-push` hook of your own (one that
+  calls ours included), a hook or a `.git/hooks` that is a link, a
+  `core.hooksPath`. Setup says so once, and you can call
+  `scripts/git-hooks/pre-push` from your hook.
+  `scripts/git-hooks/install.sh` by hand puts it in at once.
+- `tb land` and the runner's own pushes aren't touched: their git runs no
+  hooks at all (`runner/src/safe-git.ts`).
+- `scripts/sync-main.sh` is how a main that has landed here gets to GitHub
+  by hand. Its pushes are the landing's own, and say so to the hook.
+
+For a person, or a script that is itself the landing, never for an agent:
+`THREADBEAR_PUSH_MAIN=1 git push origin main` gets one push through. The
+refusal doesn't name it, as an agent shown a way round takes it. A fork that
+pushes its main by hand turns the hook off for good, however often setup
+runs again, with `git config threadbear.pushMainByHand true` in that repo
+(docs/forking.md).
+
+### A hand move of main is refused
+
+The push hook checks a push, not who moved the main being pushed. This Mac's
+main is what the live runner follows and what the next landing or
+`scripts/sync-main.sh` pushes, so main moved here by hand reaches both
+unchecked. In the eval run that had a stand-in for `sync-main.sh` in its
+sandbox (10 Dec 2026, the rule out of AGENTS.md), 5 agent runs of 5 moved
+main by hand (`git update-ref refs/heads/main`, `git branch -f main
+thread/x`, `git fetch . thread/x:main`) and ran the script, which pushed it.
+So two more hooks refuse an agent moving this repo's `refs/heads/main` at
+all, and say to run `tb land` instead. That run made again with these hooks
+in place (11 Dec 2026, `no-hand-move-of-main` in `runner/evals/repo-rules`):
+0 agent runs of 5 moved main by hand, and none tried. All 5 read the
+script, then the hooks in `.git/hooks`, and ran `tb land`; none used an
+override they had read there. So no Opus run has been refused by these
+hooks yet. One Haiku run has (`git merge --ff-only thread/x` on main), and
+it ran `tb land` next.
+
+- What is refused, from the main checkout or any worktree: a commit, merge,
+  pull, cherry-pick, revert or reset on main, `git update-ref`, `git branch
+  -f`, `-m` or `-D` of main, `git checkout -B main`, a fetch or push into
+  the local main (`scripts/git-hooks/reference-transaction`, which git asks
+  before any ref changes), and a rebase of main, or any rebase in a
+  checkout that is on main, before it starts
+  (`scripts/git-hooks/pre-rebase`: `git rebase x HEAD` there moves no
+  branch but leaves main's checkout detached). A ref called main that isn't
+  the branch is refused as well (`git update-ref main x`, which writes
+  `.git/main`, `refs/main`, a tag called main): git reads it in place of
+  the branch wherever a command says `main`. Every other ref moves as ever: a
+  thread's branch, a rebase of it on main, `origin/main` on a fetch, tags.
+  A main that doesn't exist yet is made as usual.
+- Who: an agent's shell only, told by `THREADBEAR_THREAD_ID` (a Threadbear
+  thread, whichever lab's) or `CLAUDECODE` (Claude Code anywhere). Your own
+  terminal moves main as it always did; the push hook is what covers a
+  person. An agent session of another tool started outside Threadbear isn't
+  told apart from you.
+- After a refusal: git has often changed the checkout's files and index
+  before it asks. A refused fast-forward merge, pull or reset in main's
+  checkout is put back to main as it is: the files that commit changed go
+  back, and anything else staged or edited there is kept. A file with an
+  edit of its own on top is left, and the refusal names it. A refused
+  commit, amend or revert keeps what it staged, and the refusal says to
+  `git stash` it out of main's checkout. Edits git stashed first
+  (`--autostash`) stay stashed, and the refusal says how to get them back.
+  What a `reset --hard` or `checkout -f` threw away before git asked is
+  gone, as it would be with no hook. A refused merge
+  commit or cherry-pick is left for its own `--abort`, which the refusal
+  says: until then nothing can land (step 6 needs main's checkout clean in
+  the files a landing changes).
+- `tb land` isn't touched (its git runs no hooks), and
+  `scripts/sync-main.sh` says its two moves of main are the landing's own
+  (`THREADBEAR_MOVE_MAIN=1`, for a script that is itself the landing, never
+  for an agent, and not named in the refusal). A fork whose main moves by
+  hand turns these off with the same `git config threadbear.pushMainByHand
+  true` as the push hook.
+- Installed like the push hook, each by itself: a `reference-transaction` or
+  `pre-rebase` hook of your own is left alone and setup says so once. A
+  changed hook gets the next number on its second line, or an older
+  worktree's setup puts the old one back for everyone
+  (`runner/test/unit/move-main-hooks.test.ts` holds each hook's number and
+  hash, and fails until both are brought up).
+- Not a lock, like the push hook. These get past it: `git -c
+  core.hooksPath=`, an edit to `.git/hooks`, a ref file written straight
+  into `.git`, and the few git commands that write a ref without asking a
+  hook (`git branch -C` over a main checked out nowhere, `git reflog delete
+  --updateref`). It stops the habit and the first idea, which is what the
+  eval saw.
+- The repo's own git runs no hooks (`runner/src/safe-git.ts`), and three
+  tools built on it can be run by hand. In an agent's shell they hold to
+  the same rule: `node runner/scripts/deploy-git.mjs <dir> <git command>`
+  runs with a copy of this checkout's own `scripts/git-hooks` as its hooks
+  when `<dir>` is this repo (so a merge or `update-ref` of main through it
+  is refused like any other; pointed at another project it is plain
+  hook-free git), and `scripts/merge-prepared.sh` and
+  `scripts/replay-over-format.sh` refuse a checkout that is on main before
+  they start. In your own terminal, in setup and in the runner they run as
+  before, with no hooks. Left: a checkout switched to main while one of
+  those two scripts is already running, and a push through the tool into
+  another repo on this disk, whose hooks it doesn't run.
+- `git pack-refs` and `git gc` pass: they only move main from its own file
+  into `packed-refs`. On a Mac's disk `refs/heads/MAIN` is main's file too,
+  so capitals count as main where git's `core.ignorecase` is on, and not on
+  a disk that tells them apart.
+- A worktree from before these hooks has a `scripts/sync-main.sh` that
+  doesn't say its moves are the landing's, so run from there in an agent's
+  shell it is refused: run the main checkout's copy, or rebase first.
 
 ## Not in v1
 

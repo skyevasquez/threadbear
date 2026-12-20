@@ -147,7 +147,7 @@ export async function removeTempFilesAsync(...dirs: string[]): Promise<number> {
   return removed;
 }
 
-function pidAlive(pid: number): boolean {
+export function pidAlive(pid: number): boolean {
   // 0 or less would ask about a process group, which is always there.
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;
   try {
@@ -160,8 +160,8 @@ function pidAlive(pid: number): boolean {
   }
 }
 
-// The runner's own folders (main.ts sets them at start). A sandboxed agent
-// may not read secrets/ but can read what the runner copies for it, and a
+// The runner's own folders (main.ts sets them at start). An agent below
+// Full access may not read secrets/ but can read what the runner copies for it, and a
 // path it names can be swapped for a link after any check on the name: so a
 // copy is refused when the file opened is one of the secrets, however it was
 // reached (R15, Gemini's review).
@@ -191,7 +191,15 @@ export function isRunnerSecret(st: fs.Stats): boolean {
     }
     return false;
   };
-  return guarded.secrets.some((d) => walk(d, 2));
+  return guarded.secrets.some((d) => {
+    // A legacy login token is a single file, not a secrets folder.
+    try {
+      const entry = fs.lstatSync(d, { throwIfNoEntry: false });
+      return entry?.isFile() ? entry.dev === st.dev && entry.ino === st.ino : !!entry && walk(d, 2);
+    } catch {
+      return false;
+    }
+  });
 }
 
 // Whether file (or the nearest folder of it that's there) is in the runner's
@@ -231,16 +239,18 @@ export function inRunnerHome(file: string): boolean {
 // for a named pipe (the open would block the runner) or /dev/zero (a read
 // that never ends), so the open doesn't block and the checks are on the
 // open file itself (R15). Null when it isn't one; the caller closes fd.
-export function openRegular(file: string, max = Number.MAX_SAFE_INTEGER): { fd: number; size: number } | null {
+// noFollow: refused when the file itself is a link (where the system can say);
+// oneLink: refused when it has other hard links (another name elsewhere).
+export function openRegular(file: string, max = Number.MAX_SAFE_INTEGER, opts: { noFollow?: boolean; oneLink?: boolean } = {}): { fd: number; size: number } | null {
   let fd: number;
   try {
-    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (opts.noFollow ? (fs.constants.O_NOFOLLOW ?? 0) : 0));
   } catch {
     return null;
   }
   try {
     const st = fs.fstatSync(fd);
-    if (st.isFile() && st.size <= max && !isRunnerSecret(st)) return { fd, size: st.size };
+    if (st.isFile() && st.size <= max && !isRunnerSecret(st) && (!opts.oneLink || st.nlink === 1)) return { fd, size: st.size };
   } catch {
     // not one
   }
@@ -249,8 +259,8 @@ export function openRegular(file: string, max = Number.MAX_SAFE_INTEGER): { fd: 
 }
 
 // A plain file's bytes (openRegular), at most the size it had when opened.
-export function readRegular(file: string, max?: number): Buffer | null {
-  const r = openRegular(file, max);
+export function readRegular(file: string, max?: number, opts: { noFollow?: boolean; oneLink?: boolean } = {}): Buffer | null {
+  const r = openRegular(file, max, opts);
   if (!r) return null;
   try {
     const buf = Buffer.alloc(r.size);

@@ -13,6 +13,7 @@ import { MAX_NAMED_RUNS, namedRun, type NamedRun, type RunsWait } from './ci-run
 export type Needs = { needs: NeedsWho; asks?: Ask[]; next?: string[]; nextPick?: 'one'; nextSuggested?: number; afterJobs?: true };
 
 export const END_TURN_TOOL = 'end_turn';
+export const ANSWER_DESCRIPTION_REQUIRED = 'Give each option a label and a description in { label, does }. Explain what picking it does.';
 // As the CLIs name it: under threadbear-mcp.ts's SERVER_NAME, which lives
 // here too so the adapters needn't import the server.
 export const END_TURN_FULL_NAME = `mcp__threadbear__${END_TURN_TOOL}`;
@@ -84,15 +85,13 @@ export function needsFromTool(input: unknown): Needs | undefined {
     const action = clipText(r.action, MAX_ACTION) ?? clipText(r.question, MAX_ACTION);
     if (!action) continue;
     const ask: Ask = { action };
-    const taskId = str(r.taskId, 100);
-    if (taskId) ask.taskId = taskId;
     const where = str(r.where, MAX_SHORT);
     if (where) ask.where = where;
     const reply = str(r.reply, MAX_SHORT);
     if (reply) ask.reply = reply;
     const why = clipText(r.why, MAX_ACTION);
     if (why) ask.why = why;
-    // An answer is a label, or with one reply { label, does }: does says
+    // Old records can have just a label. New answers use { label, does }: does says
     // what happens if Mike picks it, drawn under its label on the card.
     const answers = (Array.isArray(r.options) ? r.options : [])
       .map((o) => (o && typeof o === 'object' ? { label: str((o as Record<string, unknown>).label, MAX_SHORT), does: clipText((o as Record<string, unknown>).does, MAX_SHORT) } : { label: str(o, MAX_SHORT), does: undefined }))
@@ -148,7 +147,7 @@ export function askWhenFromTool(input: unknown): 'now' | 'jobsEnd' | undefined {
 // they've finished about ten times. The runner can't tell that job from one
 // he needs while he answers (a dev server) or one watching for him to do the
 // step (the SD card watcher, 1 Nov), so the agent says.
-export const JOBS_NUDGE = 'Not ended: you are asking the user something while a background job of yours is still running';
+const JOBS_NUDGE = 'Not ended: you are asking the user something while a background job of yours is still running';
 export function jobsNudge(jobs: string[]): string {
   const which = jobs.slice(0, 3).map((j) => `"${cutSafely(j, 80)}"`).join(', ');
   return `${JOBS_NUDGE} (${which}). Call end_turn again with askWhen: "jobsEnd" if the job has to finish before this thread is ready for them (a landing, a build, a check you are waiting on): the thread stays under Running, out of their inbox, and you get a turn when the job ends, where you end with the asks again. Use askWhen: "now" if they should be asked while it runs (a dev server they need for it, a job watching for them to do the step). This note comes once a turn.`;
@@ -162,7 +161,7 @@ export function jobsNudged(events: PersistedEvent[]): boolean {
 // that he never saw: the turn the job's end opens tends to report the job
 // ("Landed") and nothing else, and its card replaces the held one (Codex
 // and Gemini's review, 24 Nov 2026).
-export const HELD_NUDGE = 'Not ended: last turn you held asks back until your job ended, and the user has not seen them';
+const HELD_NUDGE = 'Not ended: last turn you held asks back until your job ended, and the user has not seen them';
 export function heldNudge(asks: string[]): string {
   const which = asks.slice(0, 5).map((a) => `"${cutSafely(a, 100)}"`).join(', ');
   return `${HELD_NUDGE} (${which}). If they still stand, end with them again as asks. If they are answered or no longer apply, call end_turn again as you were: this note comes once a turn.`;
@@ -178,7 +177,7 @@ export function heldNudged(events: PersistedEvent[]): boolean {
 // three sub-agents on Threadbear fixes and ended with snooze "6h": all three
 // were killed a minute in, and nothing landed. Mike putting a thread away
 // stops its work on purpose, so a repeat of the same call is taken.
-export const AWAY_NUDGE = 'Not ended: putting this thread away would stop your background work still running';
+const AWAY_NUDGE = 'Not ended: putting this thread away would stop your background work still running';
 export function awayNudge(how: string[], work: string[]): string {
   const which = work.length ? ` (${work.slice(0, 3).map((j) => `"${cutSafely(j, 80)}"`).join(', ')}${work.length > 3 ? ` and ${work.length - 3} more` : ''})` : '';
   const said = how.join(' and ');
@@ -215,7 +214,7 @@ const PICK_NOTE = /\s*\((?:my pick|my recommendation|recommended|suggested)\)\s*
 // without it, and the lines in the options' order as their notes. Undefined
 // when it isn't clearly the options again (several questions, a list of
 // steps), so that list stays where the agent put it.
-export function optionNotesFromList(text: string, options: string[]): { text: string; notes: string[] } | undefined {
+function optionNotesFromList(text: string, options: string[]): { text: string; notes: string[] } | undefined {
   const lines = text.replace(/\s+$/, '').split('\n');
   let start = lines.length;
   while (start > 0 && /^\s*(?:[-*•]|\d+[.)])\s+\S/.test(lines[start - 1])) start--;
@@ -440,6 +439,7 @@ const HEADING = /^\s*(#{1,6}\s+)?(?:(\*\*)\s*)?What I need from you\s*:?\s*(\*\*
 // Without a heading, a closing "Nothing needed from you right now" says it.
 const NOTHING_LINE = /(?:^\**\s*|[.!]\s+(?:\*+\s*)?|\band\s+(?:\*+\s*)?)nothing (?:else )?(?:is )?needed from you\b/i;
 const ITEM = /^(\s*)(\d{1,2}[.)]|[-*•])\s+([\s\S]*)/;
+const EMPTY_ITEM = /^(\s*)(\d{1,2}[.)]|[-*•])\s*$/;
 const headingOf = (line: string) => noBreakInRest(HEADING.exec(line), 4);
 const itemOf = (line: string) => noBreakInRest(ITEM.exec(line), 3);
 function noBreakInRest(m: RegExpExecArray | null, rest: number): RegExpExecArray | null {
@@ -477,14 +477,32 @@ export function needsFromText(text: string): Needs | undefined {
   // item. A deeper item, or one of the other kind ("Pick one:" then its
   // choices), belongs to the ask above it.
   let top: { indent: number; numbered: boolean } | undefined;
+  const kinds: { indent: number; numbered: boolean }[] = [];
+  // The kind of the first item with words so far. An item of no words or
+  // only marks ("- ", "1. ** **") doesn't set it, as its next lines may give
+  // it words or none: an empty bullet before a numbered list merged its asks
+  // into one, and a marks-only item worded on the next line let its own
+  // nested bullets set it (cross-lab review, 4 Dec).
+  const topNow = () => {
+    if (!top) {
+      const i = items.findIndex((x) => askFrom(x).action);
+      if (i >= 0) top = kinds[i];
+    }
+    return top;
+  };
   for (const line of body) {
     if (/^\s*```/.test(line)) inFence = !inFence;
-    const m = inFence ? null : itemOf(line);
+    // A bare "1." or "-" is an item still to be worded.
+    const m = inFence ? null : (itemOf(line) ?? EMPTY_ITEM.exec(line));
     if (m) {
       const kind = { indent: m[1].length, numbered: /\d/.test(m[2]) };
-      top ??= kind;
-      if (items.length && (kind.indent > top.indent || kind.numbered !== top.numbered)) items[items.length - 1] += ` ${m[3]}`;
-      else items.push(m[3]);
+      const words = m[3] ?? '';
+      const t = topNow();
+      if (items.length && t && (kind.indent > t.indent || kind.numbered !== t.numbered)) items[items.length - 1] += ` ${words}`;
+      else {
+        items.push(words);
+        kinds.push(kind);
+      }
       inItem = true;
     } else if (!line.trim()) {
       // A blank line ends an item's continuation, not the list: items are
@@ -493,7 +511,8 @@ export function needsFromText(text: string): Needs | undefined {
     } else if (inItem || inFence || (items.length && /^\s{2,}\S/.test(line))) {
       items[items.length - 1] += ` ${line.trim()}`;
       inItem = true;
-    } else if (!items.length) {
+    } else if (!items.some((i) => askFrom(i).action)) {
+      // No ask in the list yet (only marks): still the section's words.
       prose.push(line.trim());
     } else {
       // Prose after the list (what the agent will do meanwhile) isn't an ask.
@@ -501,14 +520,18 @@ export function needsFromText(text: string): Needs | undefined {
     }
   }
   const para = prose.join(' ').trim();
-  if (!items.length) {
-    if (!para || NOTHING.test(para)) return { needs: 'nothing' };
-    return { needs: 'you', asks: [askFrom(para)] };
+  // Nor is one whose words are only marks ("1. ** **"): it drew an empty
+  // card (needs-property.test.ts, 4 Dec).
+  const said = items.filter((i) => askFrom(i).action);
+  if (!said.length) {
+    const ask = askFrom(para);
+    if (!ask.action || NOTHING.test(para)) return { needs: 'nothing' };
+    return { needs: 'you', asks: [ask] };
   }
   // "Nothing right now. Worth doing next:" then a list: follow-ups, not asks.
-  if (NOTHING.test(para)) return done(items.map(nextFrom));
-  if (items.length === 1 && NOTHING.test(items[0])) return { needs: 'nothing' };
-  return { needs: 'you', asks: items.slice(0, MAX_ASKS).map(askFrom) };
+  if (NOTHING.test(para)) return done(said.map(nextFrom));
+  if (said.length === 1 && NOTHING.test(said[0])) return { needs: 'nothing' };
+  return { needs: 'you', asks: said.slice(0, MAX_ASKS).map(askFrom) };
 }
 
 // Mike's instructions ask for any follow-up after "Nothing needed from you
@@ -707,7 +730,7 @@ export function tryFirstNudge(): string {
 // on the phone with nothing to press and no way to that thread. A bare ask
 // is otherwise fine (the answer is typed), so only one naming a thread is
 // held up, once a turn, as the agent may mean it.
-export const DEAD_END_NUDGE = 'Not ended: an ask on this card points at another thread but has no link to it, so the user has no way there from the card.';
+const DEAD_END_NUDGE = 'Not ended: an ask on this card points at another thread but has no link to it, so the user has no way there from the card.';
 export function deadEndNudge(asks: Ask[]): string {
   const which = asks.filter(isDeadEnd).map((a) => `"${cutSafely(a.action, 80)}"`).join(', ');
   return `${DEAD_END_NUDGE} (${which}). Add a link to it, { title: "Open its thread", url: "thread:<its id from list_threads>" }, or leave it off this card and let that thread ask. If it isn't about another thread, call end_turn again as you were: this note comes once a turn.`;
@@ -721,6 +744,71 @@ export function hasDeadEnd(asks: Ask[]): boolean {
 }
 export function deadEndNudged(events: PersistedEvent[]): boolean {
   return nudgedSince(events, DEAD_END_NUDGE);
+}
+
+// Work that another open thread owns, finished here and left in the inbox
+// anyway. On 3 and 4 Dec 2026 Mike opened such threads four times to say
+// "another thread is on this, archive it": an Omi sweep that had sent its
+// bugs and cost numbers to the thread doing that work (20fcb4ca) and then
+// asked him that thread's question itself (b54f1d46), and a Sentry thread
+// still asking him what to do about runner freezes after the thread he had
+// pointed at it (asking "is this related?") fixed them (456da79f). So
+// end_turn asks once a turn, naming the threads by id only: their titles
+// and cards are other agents' words (read_thread has its own checks).
+export const HANDOFF_NUDGE = 'Not ended: this turn you passed work to another thread that is still open';
+export function handoffNudge(ids: string[]): string {
+  return `${HANDOFF_NUDGE} (${ids.map((id) => `thread:${id}`).join(', ')}). If that thread owns what's left, put anything still for the user (a question, a follow-up, a number they wanted) in a send_message to it, so they deal with it where the work is, and end with needs "nothing" and archive: true. If something on this card is this thread's own, call end_turn again as you were: this note comes once a turn.`;
+}
+export function handoffNudged(events: PersistedEvent[]): boolean {
+  return nudgedSince(events, HANDOFF_NUDGE);
+}
+export const SETTLED_ELSEWHERE_NUDGE = 'Not ended: the user pointed you this turn at another thread that is still waiting on them';
+export function settledElsewhereNudge(ids: string[]): string {
+  return `${SETTLED_ELSEWHERE_NUDGE} (${ids.map((id) => `thread:${id}`).join(', ')}). If your work here answers or settles what it asks, tell it so with send_message (what settled it, and that it can archive itself), so the user doesn't have to. If not, call end_turn again as you were: this note comes once a turn.`;
+}
+export function settledElsewhereNudged(events: PersistedEvent[]): boolean {
+  return nudgedSince(events, SETTLED_ELSEWHERE_NUDGE);
+}
+// The other end of those: a thread told by another this turn that its work
+// is done or handled there, still ending as a Done card in Mike's inbox. The
+// Sentry thread 456da79f, told by a3c171b9 that 8336117de fixed its runner
+// freezes (5 Dec 2026), had only archive's "when the user asked" to go on.
+// Asked once a turn, only in a turn another thread's message was in (not a
+// report from one it started: Runner.threadMessages).
+export const SETTLED_HERE_NUDGE = 'Not ended: another thread messaged you this turn';
+export function settledHereNudge(ids: string[]): string {
+  return `${SETTLED_HERE_NUDGE} (${ids.map((id) => `thread:${id}`).join(', ')}). If it says the work here is done or handled there, and nothing on your card is still for the user, end with needs "nothing" and archive: true, so they needn't archive it. If not, call end_turn again as you were: this note comes once a turn.`;
+}
+export function settledHereNudged(events: PersistedEvent[]): boolean {
+  return nudgedSince(events, SETTLED_HERE_NUDGE);
+}
+// And never over a reply to the user's own message they haven't read.
+export const KEEPS_ANSWER = "Not ended: archiving now would hide your earlier reply to the user, which they haven't read yet. Leave archive out, so it stays where they'll see it.";
+// Threads Mike linked (thread:<id>) in his messages this turn: whole ids
+// only, as a short one may be anyone's.
+const THREAD_LINK = /\(thread:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\)/gi;
+export function threadsMikeLinked(events: PersistedEvent[]): string[] {
+  const out = new Set<string>();
+  for (const e of events) {
+    if (e.type !== 'user.message' || (e.origin && e.origin !== 'phone') || e.notOwner || sentByAgent(e.text)) continue;
+    for (const m of e.text.matchAll(THREAD_LINK)) out.add(m[1].toLowerCase());
+  }
+  return [...out];
+}
+
+// A one-off schedule_message to a new thread from a thread whose own work it
+// checks on. 20fcb4ca, moving Earshot onto Modal, booked "24h Modal spend &
+// Earshot batching latency check" as a new thread (3 Dec 2026); it ran the
+// next morning as a thread of its own in Mike's inbox while 20fcb4ca was
+// still on the same costs, and he had to say so and archive it (1de0b9db).
+// Asked once a turn, as a reminder for Mike or another project's job is
+// rightly a thread of its own.
+export const SCHEDULE_HERE_NUDGE = "Not scheduled: a one-off run in a new thread lands in the user's inbox as a thread of its own.";
+export function scheduleHereNudge(): string {
+  return `${SCHEDULE_HERE_NUDGE} If it checks on this thread's own work (how a change held up, a cost or a number after a day), schedule it here instead: leave out new_thread and its folder and thread settings, so it runs where the work and its context are (this thread hibernates while idle and wakes for it). If it's separate from this thread's work (a reminder for the user, a job for another project), call schedule_message again as it was: this note comes once a turn.`;
+}
+export function scheduleHereNudged(events: PersistedEvent[]): boolean {
+  return nudgedSince(events, SCHEDULE_HERE_NUDGE);
 }
 
 // An answer that hands a step back to the agent. By its label, as the wording
@@ -757,6 +845,21 @@ const NOT_TO_PRESS = /\b(?:delet(?:e|es|ed|ing|ion)|remov(?:e|es|ed|ing)|erase|w
 // Curly apostrophes as typed on a phone or by some models, markdown links as
 // their words, and bold or italics, so they don't hide the words.
 const plain = (s: string) => s.replace(/[‘’]/g, "'").replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/[*_`]/g, '').trim();
+
+// Only direct go-aheads. A step or a request for information can take
+// free text ("Send me the URL?", "Can I get your address?").
+export const APPROVAL_CHOICES_REQUIRED = 'Not ended: this approval needs choices.';
+const ASKS_PERMISSION = /^(?:shall i|should i|want me to|do you want me to|would you like me to|ok(?:ay)? (?:to|if))\b/i;
+const APPROVAL_ACTION = /^(?:(?:(?:can|may) i|ready to|is it ok(?:ay)? to) )?(?:merge|land|deploy|publish|release|send(?! (?:me|over|(?:a |the )?(?:screenshot|photo|recording|log|file))\b)|post(?! .*\bhere\b)|push|ship|install|run(?! .*\bpaste\b)|spend|buy|pay|delete|approve|go ahead|proceed)\b/i;
+export function isMissingApprovalChoices(ask: Ask): boolean {
+  if ((ask.options?.length ?? 0) >= 2) return false;
+  const source = plain(ask.action + ' ' + (ask.why ?? ''));
+  const end = source.indexOf('?');
+  if (end < 0) return false;
+  const question = source.slice(0, end).split(/(?<=[.!])\s+/).at(-1) ?? '';
+  return ASKS_PERMISSION.test(question) || APPROVAL_ACTION.test(question);
+}
+
 export function handsOverAStep(asks: Ask[]): boolean {
   // An ask that opens a review is a pick; the card's other asks still count.
   const steps = asks.filter((a) => !a.links?.some((l) => l.url.startsWith('review:')) && !NOT_TO_PRESS.test(plain([a.action, a.why, ...(a.optionNotes ?? [])].join(' '))));
@@ -876,7 +979,7 @@ export function unansweredItems(events: PersistedEvent[], now: string[] = []): s
       notedThisTurn = [];
       endCalls.clear();
       doneAfterNote = false;
-      if ((!e.origin || e.origin === 'phone') && !sentByAgent(e.text ?? '')) {
+      if ((!e.origin || e.origin === 'phone') && !e.notOwner && !sentByAgent(e.text ?? '')) {
         const said = plainKey(e.text ?? '');
         const answered = new Set((e.answers ?? []).map((x) => plainKey(x.action)));
         const review = e.reviewId;
@@ -888,17 +991,6 @@ export function unansweredItems(events: PersistedEvent[], now: string[] = []): s
   }
   for (const t of now) open.delete(plainKey(t));
   return [...open.values()].map((i) => i.text).slice(-MAX_OPEN_ITEMS);
-}
-
-export const REVIEW_NUDGE = 'Not ended: a helper finished and its task is still in review:';
-export function reviewNudge(tasks: { title: string }[]): string {
-  return `${REVIEW_NUDGE} ${tasks.map((task) => JSON.stringify(task.title)).join(', ')}. Check the result against doneWhen. If the user needs to decide or do something, put it to them now with options and a recommendation. Offer to get it ready or do it for them where your charter allows. If the work needs their sign-off, leave it ready to close. If it should stay in review, call end_turn again. This note comes once per helper run.`;
-}
-
-// Only the card's defer control is reserved. "Wait" and "Not yet" can
-// be answers to the project's decision.
-export function putsOff(answer: string): boolean {
-  return /^not now[.!?]?$/i.test(answer.trim().replace(/\s+/g, ' '));
 }
 
 // Whether this turn has had the note (connectors.ts, nudgedThisTurn, is the same).
@@ -942,13 +1034,48 @@ function nudgedSince(events: PersistedEvent[], note: string): boolean {
 // times across 26 Nov to 1 Dec Mike clicked Explain on `next` rows that used
 // compressed shorthand or introduced follow-ups the reply never explained, vs
 // zero on option cards since this note landed).
-export type PlainCardKind = 'asks' | 'next';
+// A card that asks for a pick, from words, between things the user would judge
+// by eye, and promises the picture for after ('sketch'). "Hibernate menu: how
+// should "or wake when my inbox empties" fit in, so I can mock it up?" over
+// four worded layouts (7e9f3438, 3 Dec 2026); "I'll build a working preview of
+// your pick" (4e804220, 1 Dec); "Which title and thumbnail directions should I
+// mock up?" (471ff1a5, 23 Nov). Mike answered each with "show me some
+// examples" or "preview them all", and typed some form of that in four threads
+// in three days. The line asking for a picture (RICH_BLOCKS_LINE) was in every
+// one of those threads. Only the promise can be matched by rule (the reply
+// isn't written yet), so a card about looks that makes no promise gets a line
+// in the plain-card note instead. Both are the turn's one card note.
+// A card with three or more answers to pick from ('pick'). The sketch-first
+// rules took menus, screens and layouts put in words first from 10 cases to 0
+// in the four days after 3 Dec 2026, but choices about how a feature behaves
+// still came as words: "When an email arrives for an open thread, how should
+// its agent handle it?" (39d3b5b8), "How should Threadbear's side pane handle
+// scripts in local HTML pages?" (ad6221fe, 6 Dec), and Mike answered "can you
+// give me some examples visually of how this is going to work?". The
+// plain-card note's fourth sentence asked for a worked example on every one
+// of those cards and changed none: agents checked the wording and sent the
+// card again. With that as the first of two checks, replays of the email
+// card, an inbox for every kind of message, where Memory should go and what
+// the Usage icon follows showed worked examples 12 times in 12 (0 in 8 on the
+// note as it was), and three cards where words are right (a security rule, an
+// experiment to keep or drop, a name) stayed words. A rule that looked for
+// "how should X handle Y" in the question first missed most of those: agents
+// word the same question a new way each time
+// (~/dev/me/misc/end-turn-eval/sketch-first). Two answers are a yes or no,
+// which words carry, so those keep the note as it was.
+export type PlainCardKind = 'asks' | 'next' | 'sketch' | 'pick';
 export const PLAIN_CARD_NUDGE = 'Not ended: read this card as the user will.';
 export function plainCardNudge(kind: PlainCardKind = 'asks'): string {
   if (kind === 'next') {
     return `${PLAIN_CARD_NUDGE} They read these follow-up rows hours later, with this thread forgotten. Would they know at once what each follow-up does and why it matters? Never use compressed jargon, coined names, or bring up something your reply doesn't explain: explain it briefly in your reply too, reword the row in plain words, or drop filler rows, then call end_turn again. If they already read plainly, call end_turn again as it was. This note comes once a turn.`;
   }
-  return `${PLAIN_CARD_NUDGE} They read it first, often on their phone, before your reply or any file it links, with this thread forgotten. Would they know what each question and button means? If a label or does uses a name you or a file coined ("plan B", "thin machine"), or a term they wouldn't use, reword it to say what that choice does in their words, then call end_turn again. If it already reads plainly, call end_turn again as it was. This note comes once a turn.`;
+  if (kind === 'sketch') {
+    return `${PLAIN_CARD_NUDGE} It asks them to choose before they have seen anything, and offers the picture afterwards. Show first: make a rough version of each choice now and put them up with show_options (for one thing rather than a choice, sketch it in a \`\`\`html block in your reply), then ask about what they can see. If nothing here is something to look at, call end_turn again as it was. This note comes once a turn.`;
+  }
+  if (kind === 'pick') {
+    return `${PLAIN_CARD_NUDGE} Two checks. One: are they picking how something will look, work or behave for them (a layout, a menu, where something shows up, what happens when an email arrives, what a feature does)? Then don't ask from descriptions: make a rough version or a short worked example of each answer (what they would see, step by step, with realistic made-up content), put them up with show_options, and ask about what they can see. Two: they read the card first, often on their phone, before your reply or any file it links, with this thread forgotten. If a label or does uses a name you or a file coined ("plan B", "thin machine"), or a term they wouldn't use, reword it to say what that choice does in their words. Then call end_turn again; if neither check finds anything, call it again as it was. This note comes once a turn.`;
+  }
+  return `${PLAIN_CARD_NUDGE} They read it first, often on their phone, before your reply or any file it links, with this thread forgotten. Would they know what each question and button means? If a label or does uses a name you or a file coined ("plan B", "thin machine"), or a term they wouldn't use, reword it to say what that choice does in their words, then call end_turn again. If the answers are things they'd judge by eye or watch happen (a layout, a menu, a look, how a feature would behave for them), show a rough version or worked example of each with show_options before asking. If it already reads plainly, call end_turn again as it was. This note comes once a turn.`;
 }
 export function wantsPlainCard(asks: Ask[], next?: string[]): boolean {
   if (asks.length) {
@@ -958,6 +1085,38 @@ export function wantsPlainCard(asks: Ask[], next?: string[]): boolean {
   return Boolean(next?.some((n) => n.trim() !== ''));
 }
 
+// The agent making a picture: "mock it up", "mock up all four", "sketch",
+// "wireframe". Not "mock the API", and not a preview, which is as often a
+// deploy as a picture.
+// A sketch of something made of words is no picture: "I'll sketch a 5-minute
+// run-sheet for each" got the note on 7 Dec 2026 (1a96b21b), on a card about
+// which talk to give.
+const WORDS_SKETCH = String.raw`(?:\s+[^\s.;:!?]+){0,5}?\s+(?:run-?sheets?|beat sheets?|plans?|outlines?|agendas?|scripts?|schedules?|itinerar(?:y|ies)|roadmaps?|timelines?|proposals?|specs?|approach(?:es)?|architectures?|schemas?|APIs?|drafts?|code|makeover)\b`;
+const DRAWS = String.raw`(?:mock(?:\s(?:it|them|this|that|these|those|both|each|one|two|three|four))?[\s-]?up|sketch(?!${WORDS_SKETCH})|wireframe)`;
+const DRAWING = String.raw`(?:mock-?ups?|sketch(?:es)?|wireframes?)`;
+const PUTS_PICTURE_OFF = [
+  // "so I can mock it up", "I'll sketch", "should I mock up", "I mock up all four"
+  new RegExp(String.raw`\b(?:I|I['’]ll|I will|I can|I could|I['’]d|should I|shall I|can I|let me)\s+(?:then\s+|quickly\s+)?${DRAWS}\b`, 'i'),
+  // "I'll make a quick mockup", "I can put together two rough wireframes"
+  new RegExp(String.raw`\bI(?:['’]ll| will| can| could)?\s+(?:build|make|put together|do|draw)\s+(?:\w+\s){0,4}?${DRAWING}\b`, 'i'),
+  // "a working preview of your pick"
+  /\b(?:previews?|mock-?ups?|sketch(?:es)?|prototypes?)\s+of\s+(?:your|the|whichever)\s+(?:pick|choice|one)\b/i,
+];
+// A card that already opens a review, or a picture or page on this machine, has
+// shown something: "Tell me what's off and I redo the sketch", under a link to
+// the sketch, got the note too (eadb1a97, 4 Dec 2026).
+const SHOWN_ALREADY = /^review:|^(?:\/|~\/)\S.*\.(?:html?|png|jpe?g|gif|webp|svg|pdf|mp4|mov)$/i;
+export function defersPicture(asks: Ask[]): boolean {
+  if (asks.some((a) => a.links?.some((l) => SHOWN_ALREADY.test(l.url)))) return false;
+  return asks.some((a) => [a.action, a.why, ...(a.options ?? []), ...(a.optionNotes ?? [])].some((t) => typeof t === 'string' && PUTS_PICTURE_OFF.some((re) => re.test(t))));
+}
+
+// Three or more answers on one question, with nothing shown yet.
+export function picksFromSeveral(asks: Ask[]): boolean {
+  if (asks.some((a) => a.links?.some((l) => SHOWN_ALREADY.test(l.url)))) return false;
+  return asks.some((a) => (a.options?.length ?? 0) >= 3);
+}
+
 // A change only Mike can judge, left as a soft line at the end of a done
 // reply. On 6 Nov 2026 (thread 524cd997) two turns in a row put Whisper
 // dictation on his phone with needs "nothing" and ended "I haven't heard how
@@ -965,7 +1124,7 @@ export function wantsPlainCard(asks: Ask[], next?: string[]): boolean {
 // while he was in the middle of trying it; he asked why it wasn't in Needs
 // you. Waiting for something to turn up later by itself stays "nothing".
 // Replays: ~/dev/me/misc/end-turn-eval/needs-you.
-export const ONLY_THEY_CAN_TRY =
+const ONLY_THEY_CAN_TRY =
   'When only the user can tell whether what you made works (their voice, their phone, how it feels to use) and nobody has tried it yet, trying it is an ask, with needs "you" ("Dictate a sentence on your phone and tell me what it typed"), not an "if it\'s off, tell me" line at the end of your reply. Something that will only show up later by itself (the next thread that hits it) is no ask. ';
 
 // What to put in it, the same for both providers.
@@ -973,13 +1132,13 @@ const END_TURN_ASKS =
   'needs "nothing" when the work is finished (or still going by itself) and nothing waits on the user. ' +
   'needs "you" when it does: an approval, a decision, a key, something to look at, a question. Give one ask per thing they have to do, most blocking first. ' +
   ONLY_THEY_CAN_TRY +
-  'The asks are your "What I need from you" list: the user reads and answers them in a card under your message, each drawn as one paragraph of message text, its action then its why, with its buttons under it. So don\'t also list them in your message. ' +
+  'The asks are your "What I need from you" list: the user reads and answers them in a card under your message, each drawn as one paragraph of message text, its action then its why, with its answers under it. So don\'t also list them in your message. ' +
   'Write each ask the way you would in that list, so it makes sense on its own to someone who has forgotten everything: action is its first sentence, the thing to do or the question ("Next time you leave the room, take your phone and leave the laptop idle on power."); why carries on the same paragraph with what it is about and what you want back, in a sentence or two ("It should lock within a minute of you going. Tell me whether it did, and I\'ll tune the Bluetooth cutoff."). Say where in it when it matters (System Settings › Bluetooth), and name things rather than places (not "Slack #channel", but "Your Slack draft to Emily names the automation guy Hayden; he is Pete"). When one ask is several questions, end its why with them as a short markdown list, one per line, rather than running them together; choices go in options, not the list, with suggested for your pick. ' +
   'Give links whenever there is somewhere to go to do it or judge it: the page to log in on, the Slack message (its permalink), the PR, the preview, the file or screenshot to look at, the project to open (a path opens in its own app, e.g. a .key file in Keynote), review:<id> for a show_options review in this thread (its window, to compare and pick), or thread:<id> when the step is in another thread (that thread, to answer it there). Each is a button on the ask, so title it as the action ("Open login page", "Open the Slack message", "Open Short 4 in Tandem"). ' +
   // Mike, 29 Oct: an ask said "Look at the screenshots in Highlights" in
   // plain words over a "See the tab" button for the same screenshot.
   'The paragraph is markdown, so where action or why names the thing a link opens, make those words a link to the same url ("Look at [the pairing screenshot](/Users/you/shots/pair.png) and say whether to land it."): the user can hover them for a peek or click them, and the button stays as the next step. ' +
-  'Every decision or yes/no question needs options: 2 to 4 short likely answers, e.g. ["Go", "Not yet"] or ["Merge", "Test locally first"], with suggested: the index of the one you would pick. "Say go for X, or name another" is a decision too: give ["Go", ...the other candidates]. The user can always write their own answer instead, so options never box them in. ' +
+  'Give 2 to 4 options for every decision or yes/no question, each with a short label and what it does, e.g. { label: "Merge", does: "Publish the changes on main" }. Set suggested to the index of your pick. The user can always write their own answer. ' +
   TRY_IT_FIRST +
   // Mike, 30 Oct & 26 Nov 2026: follow-ups in closing prose over a plain Done card
   // get forgotten; encourage real follow-ups and optional next-direction forks without filler.
@@ -1050,6 +1209,9 @@ const CODEX_MESSAGE_END_TURN_DESCRIPTION =
 // earlier question without saying which, and refused "Merge these 8 in
 // this order: #38, #24, #25..." for want of what each one was and how
 // serious ("I need more context on what these things are").
+// "Before archiving": from 30 Nov to 7 Dec 2026 Mike asked "anything else
+// to consider?" after ~10 done reports, and the agent then listed what it
+// already knew (ad6221fe: the fix wasn't in his running app yet).
 const ONE_REPLY_REPLY =
   'Then write your reply as ordinary text straight after it, as your final message. ' +
   'That reply is the only text the user sees from this turn: everything you write before end_turn folds away into your working, out of sight. So don\'t write your answer before calling it, and call no tools after it. ' +
@@ -1057,9 +1219,10 @@ const ONE_REPLY_REPLY =
   'If they may have lost track (a long turn, work picked up from another thread, a thread they didn\'t start), open with one line on what the work is for and where it stands, before the latest step. ' +
   'If it answers something they asked earlier (a note on a card, a follow-up question), open by saying what they asked. ' +
   'A work report is a few bullets of what changed and the result, each linked to where it can be checked: [tests pass](work:npm test) quotes a few words of a step in your working (the command you ran or its description) and opens it there, lit up; [its own thread](thread:<its id from list_threads>) opens another thread; web pages and files link as usual. ' +
+  'The bullets also say, in a few words each, anything they\'d want to know before archiving: a fix not yet in their running app, a limit left on purpose, something untested. If there\'s none, add nothing. ' +
   'An explanation, a draft or an answer to their question is prose, at the length it needs. ' +
   'When they\'re deciding about several things (PRs, commits, findings), give each a few words on what it is, as they\'d see it, and how serious: never bare numbers or ids. A security question first says who could do what. ' +
-  'When you\'re asking something, include the full draft to approve (text to send elsewhere goes in a ```slack, ```email or ```draft block, shown line for line with a Copy button) or the options to choose from in the reply. The question itself, and what each answer would do, are in the card under the reply, so don\'t repeat them. ' +
+  'When you\'re asking something, include the full draft to approve or the options to choose from in the reply. The question itself, and what each answer would do, are in the card under the reply, so don\'t repeat them. ' +
   'Never write a "What I need from you" section, a "Nothing needed from you" line or a list of follow-ups in the reply: asks and next are those. ';
 
 // Only what the fields' own descriptions don't say (threadbear-mcp.ts):
@@ -1091,7 +1254,7 @@ export function endTurnDescription(provider: 'claude' | 'codex', bulletReplies: 
 // What an accepted one-reply end_turn says: the reply comes next. The
 // runner knows the result by these words and keeps the text after it as
 // the turn's reply (runner.ts, onOutput).
-export const ONE_REPLY_NEXT = 'Now write your reply';
+const ONE_REPLY_NEXT = 'Now write your reply';
 
 export function oneReplyAccepted(needsYou: boolean, restart = '', wroteFirst = false): string {
   const first = wroteFirst ? WROTE_FIRST : '';
@@ -1115,10 +1278,15 @@ const ASKS_NEED_THE_REPLY =
 // that was 13 of 84 one-reply turns, one trading 2,359 characters for 96, and
 // a real answer folded under "The bear picture test is still waiting on you".
 const MESSAGE_STANDS = 'your message above is the reply';
+// With one reply, end_turn isn't in CLAUDE_CODE_TERMINAL_MCP_TOOLS (adapter.ts),
+// so obeying "Stop here, with no more text" can trigger the CLI's "Your previous
+// response had no visible output" nudge and make the agent rewrite its entire
+// reply (which the runner drops anyway, wasting tokens).
+export const EMPTY_STOP_NOTE = 'If you are then told your response had no visible output, answer "Done." alone: never write the reply again.';
 export function oneReplyAlreadyWritten(needsYou: boolean, restart = ''): string {
   return needsYou
-    ? `${ENDED} will wait in Needs you.${restart} Stop here, with no more text: ${MESSAGE_STANDS}, the asks go in a card under it, and nothing written now reaches the user.`
-    : `${ENDED} is done. Stop here, with no more text: ${MESSAGE_STANDS}, and nothing written now reaches the user.`;
+    ? `${ENDED} will wait in Needs you.${restart} Stop here, with no more text: ${MESSAGE_STANDS}, the asks go in a card under it, and nothing written now reaches the user. ${EMPTY_STOP_NOTE}`
+    : `${ENDED} is done. Stop here, with no more text: ${MESSAGE_STANDS}, and nothing written now reaches the user. ${EMPTY_STOP_NOTE}`;
 }
 
 // That answer, read back: the turn has its reply, so the Stop hook doesn't
@@ -1153,14 +1321,14 @@ export function strayAskFields(input: unknown): string[] {
 }
 export function strayAskProblem(fields: string[], oneReply: boolean): string {
   const named = fields.map((f) => `\`${f}\``).join(', ');
-  const inside = oneReply ? 'asks: [{ question, options: [{ label, does }] }]' : 'asks: [{ action, why, options: [...] }]';
+  const inside = oneReply ? 'asks: [{ question, options: [{ label, does }] }]' : 'asks: [{ action, why, options: [{ label, does }] }]';
   return `${named} ${fields.length === 1 ? "isn't one of end_turn's own fields" : "aren't end_turn's own fields"}, so the card would have no ask. Each ask goes inside asks, one object per thing to answer: ${inside}.`;
 }
 
 export function endTurnMisfit(problem: string, oneReply: boolean): string {
   const shape = oneReply
-    ? '{ headline?, needs?, asks?: { question, options?: { label, does? }[], suggested?, links? }[], next?, nextPick?, nextSuggested?, archive?, snooze?, waitFor?, waitForRuns? }, then write your reply after it, as ordinary text: that reply is the only text the user sees from the turn.'
-    : '{ needs?, summary?: string[], asks?: { action, why, reply?, options?: string[], suggested?, links? }[], next?, nextPick?, nextSuggested?, archive?, snooze?, waitFor?, waitForRuns? }, after writing your reply as ordinary text, with nothing after the call.';
+    ? '{ headline?, needs?, asks?: { question, options?: { label, does }[], suggested?, links? }[], next?, nextPick?, nextSuggested?, archive?, snooze?, waitFor?, waitForRuns? }, then write your reply after it, as ordinary text: that reply is the only text the user sees from the turn.'
+    : '{ needs?, summary?: string[], asks?: { action, why, reply?, options?: { label, does }[], suggested?, links? }[], next?, nextPick?, nextSuggested?, archive?, snooze?, waitFor?, waitForRuns? }, after writing your reply as ordinary text, with nothing after the call.';
   return `Not ended: those arguments don't fit end_turn.\n${problem}\nCall it with ${shape} Go by this rather than the tool's description, which can be out of date in a session this old, and reloading it won't change that.`;
 }
 
@@ -1259,7 +1427,7 @@ export function replyAsksNudge(sentence: string): string {
   const quoted = sentence.length > 160 ? `${sentence.slice(0, 160)}…` : sentence;
   return (
     `${REPLY_ASKS} ("${quoted}"), but your end_turn said nothing is needed, so the thread shows as done with no card to answer on. ` +
-    'If you need their answer before you can go on, call end_turn again now with needs "you" and that question in asks, one entry per question, each with its likely answers: asks: [{ question, options: [{ label }] }] (a go-ahead takes "Go" and "Not yet"). ' +
+    'If you need their answer before you can go on, call end_turn again now with needs "you" and that question in asks, one entry per question, each with its likely answers: asks: [{ question, options: [{ label, does }] }] (a go-ahead takes "Go" and "Not yet"). ' +
     "Your message above is the reply: don't write it again, and write nothing else. " +
     'If it needs no answer from them, stop here with no more text.'
   );
@@ -1598,8 +1766,8 @@ export class WakeRead {
 // says when it hands a message over (adapter.ts, unreadMessage).
 // A sub-agent's end_turn mustn't use the refusal up, so only a call that
 // has reached the thread's events is checked (threadbear-mcp.ts).
-export const UNREAD_MESSAGE = 'Not ended: the user sent a message while you were writing this call, and you have not read it yet.';
-export const UNREAD_MESSAGE_NEXT_PROMPT = `${UNREAD_MESSAGE} This CLI cannot add it to the prompt already running, and it does not come with this result.`;
+const UNREAD_MESSAGE = 'Not ended: the user sent a message while you were writing this call, and you have not read it yet.';
+const UNREAD_MESSAGE_NEXT_PROMPT = `${UNREAD_MESSAGE} This CLI cannot add it to the prompt already running, and it does not come with this result.`;
 export type UnreadRefusal = 'withResult' | 'nextPrompt';
 export function unreadMessageRefusal(kind: UnreadRefusal = 'withResult'): string {
   // Not "answer it": with one reply the answer comes after end_turn, and

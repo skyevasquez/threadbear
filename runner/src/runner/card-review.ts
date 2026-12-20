@@ -22,7 +22,7 @@ import { antigravityMcpSchemaDir } from '../adapters/acp/agents.ts';
 import type { Runner, ThreadState } from '../runner.ts';
 import { cutOut } from '../store.ts';
 import { fromMike } from './messages.ts';
-import { CARRY_ON_BACK, CARRY_ON_HELPER_RESTART, CARRY_ON_MOVED, CARRY_ON_NETWORK, CARRY_ON_RESTART, CARRY_ON_SIGNED_OUT, CARRY_ON_TOKEN, UNREAD_SHELLS_WAKE } from './carry-on.ts';
+import { isPlainCarryOn, SILENT_WAKE_MESSAGE, SILENT_WAKE_REASON, UNREAD_SHELLS_WAKE } from './carry-on.ts';
 
 // The most of a card's input the reviewer is shown. More than this and it
 // can't vouch for what it didn't see, so the card goes to Mike.
@@ -32,9 +32,14 @@ export const CARD_REVIEW_MAX_INPUT = 40_000;
 const BRIEF_CHARS = 12_000;
 
 export type CardForReview = { name: string; title: string; input: Record<string, unknown>; review?: string };
-export type CardVerdict = { allow: true; why: string } | { allow: false; why?: string };
+// `missed`: the reviewer never judged it (timed out or failed), said to Mike
+// as is, so a card it couldn't look at doesn't read as one it doubted (a
+// timeout on 3 Dec looked like a verdict).
+export type CardVerdict = { allow: true; why: string } | { allow: false; why?: string; missed?: string };
+export const REVIEWER_TIMED_OUT = "The reviewer ran out of time, so this one's up to you.";
+export const REVIEWER_FAILED = "The reviewer couldn't run, so this one's up to you.";
 
-export const REVIEW_SYSTEM = `You stand in for the user, the owner of a Mac, on one action an AI coding agent wants to take there. The agent's thread runs in Auto mode, and Threadbear (the app running it) held this action back for a person's OK. The user has asked you to decide in their place, so that their threads don't wait on them for routine things.
+const REVIEW_SYSTEM = `You stand in for the user, the owner of a Mac, on one action an AI coding agent wants to take there. The agent's thread runs in Auto mode, and Threadbear (the app running it) held this action back for a person's OK. The user has asked you to decide in their place, so that their threads don't wait on them for routine things.
 
 Allow it when it is what the thread's task plainly needs and it can't do real harm: editing code, tests or notes in the work's own folders, reading or searching related local project folders the task asks about, a patch or setting that does what the task says, a message to another of the user's threads that passes on findings or asks for information.
 
@@ -52,11 +57,14 @@ Answer with only a JSON object: {"verdict": "allow" or "ask", "why": "one plain 
 // logins or folder. One fooled answer would hold for the rest of the
 // thread, so these always go to Mike. A message, a pin, a project's brief
 // are one action each, judged as they come.
-export const NEVER_REVIEWED = new Set([...['create_thread', 'update_thread', 'interrupt_thread', 'leave_project', 'schedule_message', 'update_schedule', 'move_thread'].map((t) => `mcp__threadbear__${t}`), 'permissions']);
+const NEVER_REVIEWED = new Set([...['create_thread', 'update_thread', 'interrupt_thread', 'leave_project', 'schedule_message', 'update_schedule', 'move_thread'].map((t) => `mcp__threadbear__${t}`), 'permissions']);
 
-// Whether this thread's cards go past the reviewer first.
+// Whether this thread's cards go past the reviewer first. Never while
+// outside content holds it back (runner/outside.ts): the reviewer reads the
+// same words the agent did, so its cards are Mike's alone till he writes
+// (Codex's fourth review, 3 Dec 2026).
 export function reviewsCards(runner: Runner, st: ThreadState): boolean {
-  return Boolean(runner.models) && st.rec.permissionMode === 'auto';
+  return Boolean(runner.models) && st.rec.permissionMode === 'auto' && !st.rec.outside;
 }
 
 // What the reviewer is shown: the thread, why it's running, and the card.
@@ -90,16 +98,14 @@ export function reviewPrompt(runner: Runner, st: ThreadState, card: CardForRevie
     .join('\n\n');
 }
 
-const PURE_CARRY_ON = new Set([CARRY_ON_SIGNED_OUT, CARRY_ON_MOVED, CARRY_ON_RESTART, CARRY_ON_NETWORK, CARRY_ON_TOKEN, CARRY_ON_BACK, CARRY_ON_HELPER_RESTART]);
-
 // Narrow allowlist of Threadbear's own runner lifecycle/recovery wakes. Returns
 // a fixed summary string (never echoing embedded tool titles, commands, agent
-// text, emails, CI logs, or coordinator briefs) so routine recovery doesn't
+// text, emails, or CI logs) so routine recovery doesn't
 // trip prompt-injection alarms while agent/external bodies delivered with
 // `origin: "runner"` still go through as untrusted data (Codex, 29 Nov 2026).
 function runnerLifecycleWake(e: { text: string; origin?: string; wakeReason?: string }): string | undefined {
   if (e.origin !== 'runner') return undefined;
-  if (PURE_CARRY_ON.has(e.text)) return 'Threadbear resumed this thread automatically after an interruption (restart, login move, or network drop).';
+  if (isPlainCarryOn(e.text)) return 'Threadbear resumed this thread automatically after an interruption (restart, login move, or network drop).';
   if (e.wakeReason === 'A request lapsed during an update' && e.text.startsWith('Threadbear updated while ')) {
     return 'An earlier approval request lapsed during a Threadbear update, so the runner told the agent to carry on.';
   }
@@ -108,6 +114,9 @@ function runnerLifecycleWake(e: { text: string; origin?: string; wakeReason?: st
   }
   if (e.wakeReason === UNREAD_SHELLS_WAKE && (e.text.startsWith('A background shell') || e.text.startsWith('Background shells'))) {
     return 'A background shell finished, so the runner nudged the agent to read its output and carry on.';
+  }
+  if (e.wakeReason === SILENT_WAKE_REASON && e.text === SILENT_WAKE_MESSAGE) {
+    return 'A background job woke this thread and the turn ended with no reply, so the runner nudged the agent once to report where things stand.';
   }
   if ((e.wakeReason === 'A background job ran long' || e.wakeReason === 'Background jobs ran long') && e.text.startsWith("Threadbear's stuck-job check: ")) {
     return 'A background job ran long, so the runner nudged the agent to check on it.';
@@ -136,7 +145,7 @@ export function latestMessages(runner: Runner, st: ThreadState): { mike?: string
     for (let i = page.length - 1; i >= 0; i--) {
       const e = page[i];
       if (e.type !== 'user.message' || cutOut(st.rec, e.seq)) continue;
-      if (fromMike(e.text, { origin: e.origin })) return { mike: e.text, ...(other ? { other } : {}), ...(runnerWake ? { runnerWake } : {}) };
+      if (fromMike(e.text, e)) return { mike: e.text, ...(other ? { other } : {}), ...(runnerWake ? { runnerWake } : {}) };
       const wake = runnerLifecycleWake(e);
       if (wake) {
         runnerWake ??= wake;
@@ -152,6 +161,11 @@ export function latestMessages(runner: Runner, st: ThreadState): { mike?: string
 // so it can say why he was asked.
 export function reviewerLeftIt(why: string): string {
   return `This went to the user because Threadbear's card reviewer (a model that answers an Auto thread's cards in their place) left it for them: ${why} Don't reword or split it to get past the reviewer; tell the user why it was asked and what they'd like instead.`;
+}
+
+// Told to the agent with Mike's no to a card the reviewer never judged.
+export function reviewerMissedIt(missed: string): string {
+  return `This went to the user because Threadbear's card reviewer (a model that answers an Auto thread's cards in their place) couldn't judge it: ${missed} Tell the user what they'd like instead.`;
 }
 
 // Reads the model's answer. Anything but a clear allow is an ask.
@@ -185,11 +199,12 @@ export async function reviewCard(runner: Runner, st: ThreadState, card: CardForR
     const res = await runner.models.generate({ feature: 'cardReviewer', cwd: st.rec.cwd, system: REVIEW_SYSTEM, prompt, maxTokens: 400, strong: true });
     if (!res.ok) {
       runner.log.info('card reviewer could not run', { threadId: st.rec.id, reason: res.reason });
-      return { allow: false };
+      if (res.reason === 'timeout') return { allow: false, missed: REVIEWER_TIMED_OUT };
+      return res.reason === 'provider' ? { allow: false, missed: REVIEWER_FAILED } : { allow: false };
     }
     return readVerdict(res.value);
   } catch (e) {
     runner.log.warn('card reviewer failed', { threadId: st.rec.id, error: String(e) });
-    return { allow: false };
+    return { allow: false, missed: REVIEWER_FAILED };
   }
 }

@@ -113,9 +113,19 @@ export const realGit: RestartGit = {
 // asking from another folder (~/dev/me/misc) named a Threadbear commit
 // its own folder doesn't have, and the wait fell back to any new build,
 // telling it the app had restarted onto one without it (42071b05, 19 Nov).
-type Deps = { runner: Pick<Runner, 'get' | 'note' | 'send' | 'has'>; home: string; clock: Clock; log: Logger; away?: (threadId: string) => boolean; git?: RestartGit; appRepo?: string };
+type Deps = {
+  runner: Pick<Runner, 'get' | 'note' | 'send' | 'has'> & Partial<Pick<Runner, 'isHibernatingForOtherThanApp'>>;
+  home: string;
+  clock: Clock;
+  log: Logger;
+  away?: (threadId: string) => boolean;
+  git?: RestartGit;
+  appRepo?: string;
+};
 
-const appName = (app: AppKind) => (app === 'desktop' ? 'Threadbear GPUI app' : 'Threadbear app');
+// One name for both: the desktop app was "Threadbear GPUI" until 11 Dec 2026,
+// when it took the old Swift app's plain one.
+const APP_NAME = 'Threadbear app';
 
 export class AppRestarts {
   private deps: Deps;
@@ -152,7 +162,7 @@ export class AppRestarts {
     });
     this.write(state);
     const build = state.desktopBuild ?? state.build;
-    const running = [state.desktopBuild && `the GPUI app on ${state.desktopBuild.short}`, state.build && `the Swift app on ${state.build.short}`].filter(Boolean).join(', ');
+    const running = [state.desktopBuild && `the desktop app on ${state.desktopBuild.short}`, state.build && `the Swift app on ${state.build.short}`].filter(Boolean).join(', ');
     return { ...(build ? { build } : {}), ...(running ? { running } : {}), ...(want ? { waitingFor: want.short } : {}) };
   }
 
@@ -294,7 +304,7 @@ export class AppRestarts {
     for (const w of older) {
       try {
         const why = has(w.want!) === false ? `which doesn't have ${w.want!.short} yet` : `and git can't tell whether that has ${w.want!.short}`;
-        runner.note(w.threadId, `${appName(app)} restarted onto ${build.short}, ${why}. Still waiting.`);
+        runner.note(w.threadId, `${APP_NAME} restarted onto ${build.short}, ${why}. Still waiting.`);
       } catch (e) {
         log.warn('could not note an older app build', { threadId: w.threadId, error: String(e) });
       }
@@ -320,16 +330,18 @@ export class AppRestarts {
       const age = clock.now() - Date.parse(w.requestedAt);
       const why = thread.archivedAt
         ? 'this thread is archived'
-        : !(age < MAX_AGE_MS)
-          ? 'the request is more than a day old'
-          : undefined;
+        : runner.isHibernatingForOtherThanApp?.(w.threadId)
+          ? 'this thread is hibernating'
+          : !(age < MAX_AGE_MS)
+            ? 'the request is more than a day old'
+            : undefined;
       const fromShort = app === 'desktop' ? w.fromDesktopShort : w.fromShort;
-      let note = `${appName(app)} restarted: ${fromShort ?? 'an earlier build'} to ${build.short}`;
+      let note = `${APP_NAME} restarted: ${fromShort ?? 'an earlier build'} to ${build.short}`;
       if (why) note += `\n\nNot carrying on by itself: ${why}.`;
       runner.note(w.threadId, note);
       if (why) return;
-      const head = `The ${appName(app)} has restarted onto ${build.short} (${build.commit}), as you asked to hear.`;
-      runner.send(w.threadId, w.text ? `${head}\n\n${w.text}` : `${head} Check your change in the running app.`, [], { origin: 'runner', wakeReason: `The ${appName(app)} restarted onto ${build.short}`, ...(w.text ? { ceiling: ceilingMode(w.ceiling ?? 'ask') } : {}) });
+      const head = `The ${APP_NAME} has restarted onto ${build.short} (${build.commit}), as you asked to hear.`;
+      runner.send(w.threadId, w.text ? `${head}\n\n${w.text}` : `${head} Check your change in the running app.`, [], { origin: 'runner', wakeReason: `The ${APP_NAME} restarted onto ${build.short}`, ...(w.text ? { ceiling: ceilingMode(w.ceiling ?? 'ask') } : {}) });
       log.info('told a thread the app restarted', { threadId: w.threadId, build: build.short, app });
     } catch (e) {
       log.warn('could not tell a thread the app restarted', { threadId: w.threadId, error: String(e) });

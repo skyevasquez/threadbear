@@ -34,6 +34,7 @@
 // The files are paths from runner/, or globs, as node takes them. It
 // exits 1 when a test failed, as node does. Plain .mjs so node loads it
 // without a loader.
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -180,6 +181,32 @@ for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
     setTimeout(() => process.exit(code), 10_000).unref();
   });
 }
+// /usr/bin/git checks the Xcode licence again for each worker's private
+// HOME. Resolve Apple's Git once here. Its git-core directory has a link
+// to that same binary, without putting all of Xcode's tools ahead of ours.
+async function useAppleGit() {
+  const dirs = (process.env.PATH ?? '').split(':');
+  const index = dirs.findIndex((dir) => path.join(dir, 'git') === '/usr/bin/git');
+  if (index < 0) return;
+  try {
+    const opts = { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 };
+    if (path.normalize(execFileSync('/usr/bin/which', ['git'], opts).trim()) !== '/usr/bin/git') return;
+    const git = execFileSync('/usr/bin/xcrun', ['--find', 'git'], opts).trim();
+    if (!path.isAbsolute(git) || git.includes(':') || git === '/usr/bin/git') return;
+    const core = path.resolve(path.dirname(git), '../libexec/git-core');
+    // A developer directory owned by another account would invalidate
+    // the entire PATH for workers that use strict program lookup.
+    const { resolveProgramOnPath } = await import('../../src/script-trust.ts');
+    const lookup = resolveProgramOnPath('git', [core], { strict: true, top: path.resolve(import.meta.dirname, '../../..') });
+    if (!lookup.ok || lookup.resolved?.real !== fs.realpathSync(git)) return;
+    dirs.splice(index, 0, core);
+    process.env.PATH = dirs.join(':');
+  } catch {
+    // No developer tools or a different layout: leave the usual lookup alone.
+  }
+}
+if (process.platform === 'darwin') await useAppleGit();
+
 const stream = run({
   files: order.map(([f]) => f),
   concurrency: concurrency === true ? defaultConcurrency() : concurrency,
@@ -208,15 +235,9 @@ const fileItself = (d) => d.nesting === 0 && d.entryFile === undefined && (d.lin
 const passedFiles = new Set();
 const failedFiles = new Set();
 const failedTests = [];
-stream.on('test:complete', (d) => {
-  if (fileItself(d) && d.details?.passed && !stopped.signal.aborted) passedFiles.add(key(d.file));
-});
-stream.on('test:fail', (d) => {
-  if (typeof d.file !== 'string' || d.todo !== undefined || stopped.signal.aborted) return;
-  // A test a helper defines has the helper as its file, and the test file
-  // that imported it as entryFile: it's the test file that runs again.
-  failedFiles.add(key(d.entryFile ?? d.file));
-  if (!fileItself(d) && !failedTests.includes(d.name)) failedTests.push(d.name);
+const runFiles = new Set(order.map(([f]) => key(f)));
+const recordFail = (file) => {
+  failedFiles.add(file);
   if (!failFast) return;
   process.exitCode = 1;
   // Never longer than 10 s, as for a signal: the reporters are cut short
@@ -224,6 +245,22 @@ stream.on('test:fail', (d) => {
   setTimeout(() => process.exit(1), 10_000).unref();
   // After this event's other listeners (the reporters) have it.
   queueMicrotask(() => stopped.abort());
+};
+stream.on('test:complete', (d) => {
+  if (!fileItself(d) || stopped.signal.aborted) return;
+  if (d.details?.passed) passedFiles.add(key(d.file));
+  else if (d.details?.passed === false) recordFail(key(d.file));
+});
+stream.on('test:fail', (d) => {
+  if (typeof d.file !== 'string' || d.todo !== undefined || stopped.signal.aborted) return;
+  if (!fileItself(d) && !failedTests.includes(d.name)) failedTests.push(d.name);
+  // A test a helper defines has the helper as its file, and the test file
+  // that imported it as entryFile: it's the test file that runs again.
+  // Before Node 24.22 there's no entryFile: the helper isn't a file this
+  // run was given, and the test file's own test:complete says it failed.
+  const file = key(d.entryFile ?? d.file);
+  if (d.entryFile === undefined && !runFiles.has(file)) return;
+  recordFail(file);
 });
 process.on('exit', () => {
   if (failFast && failedFiles.size > 0) {

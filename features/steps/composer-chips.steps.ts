@@ -67,6 +67,15 @@ for (const [step, want] of [
   });
 }
 
+Given('Claude and Codex will each list a new model on the next refresh', async function (this: ThreadbearWorld) {
+  await this.app.do({
+    cmd: 'mock', method: 'nextPickerModels', params: {
+      claude: { id: 'fable', model: 'claude-fable-5-2', title: 'Fable 5.2' },
+      codex: { id: 'gpt-6.4-sol', model: 'gpt-6.4-sol', title: 'GPT-6.4-Sol' },
+    },
+  });
+});
+
 // The model chip clicked, as a person does, which opens its popover.
 When('I open the model picker', async function (this: ThreadbearWorld) {
   await waitUntilChipReady(this, 'model');
@@ -173,6 +182,15 @@ Given('the Claude pool has 10 logins', async function (this: ThreadbearWorld) {
   assert.fail(`10 Claude logins didn't arrive:\n${lines.join('\n')}`);
 });
 
+When('OpenCode finishes checking effort levels for GPT-6 Astra', async function (this: ThreadbearWorld) {
+  const out = await this.app.do({ cmd: 'mock', method: 'accounts', params: {} });
+  const { accounts } = JSON.parse(out.slice(out.indexOf('{'))) as { accounts: { id: string; models: { id: string; effortLevels?: string[] }[] }[] };
+  const model = accounts.find((a) => a.id === 'opencode-main')?.models.find((m) => m.id === 'opencode/gpt-6-astra');
+  assert.ok(model);
+  model.effortLevels = ['low', 'medium', 'high', 'xhigh', 'max'];
+  await this.app.do({ cmd: 'mock', method: 'accounts', params: { accounts } });
+});
+
 Given('the runner also has a Gemini login and an OpenCode login', async function (this: ThreadbearWorld) {
   const out = await this.app.do({ cmd: 'mock', method: 'accounts', params: {} });
   type MockAccount = { id: string; provider: string };
@@ -195,7 +213,7 @@ Given('the runner also has a Gemini login and an OpenCode login', async function
       title: 'OpenCode',
       configDir: '~/.config/opencode',
       models: [
-        { id: 'opencode/gpt-6-astra', model: 'opencode/gpt-6-astra', title: 'GPT-6 Astra', effortLevels: ['low', 'medium', 'high', 'xhigh', 'max'] },
+        { id: 'opencode/gpt-6-astra', model: 'opencode/gpt-6-astra', title: 'GPT-6 Astra' },
         { id: 'opencode/big-pickle', model: 'opencode/big-pickle', title: 'Big Pickle' },
       ],
     },
@@ -212,6 +230,19 @@ Given('the runner also has a Gemini login and an OpenCode login', async function
 
 Then('the composer\'s permission mode is {string}', async function (this: ThreadbearWorld, mode: string) {
   await this.until(`permission mode ${mode}`, (d) => (d.composer as { mode?: string }).mode === mode);
+});
+
+When('an email holds {string} on Auto', async function (this: ThreadbearWorld, title: string) {
+  const t = await this.until(`a thread called "${title}"`, (d) => this.thread(d, title));
+  await this.app.do({ cmd: 'mock', method: 'outside', params: { threadId: t.id, source: 'email' } });
+});
+
+Then('the composer shows an {string} outside hold', async function (this: ThreadbearWorld, source: string) {
+  await this.until(`outside hold ${source}`, (d) => (d.composer as { outside?: string | null }).outside === source);
+});
+
+Then('the composer shows no outside hold', async function (this: ThreadbearWorld) {
+  await this.until('no outside hold', (d) => !(d.composer as { outside?: string | null }).outside);
 });
 
 Then('the model chip says {string}', async function (this: ThreadbearWorld, chip: string) {
@@ -245,6 +276,19 @@ Then('right-clicking Send doesn\'t offer {string}', async function (this: Thread
 
 When('I right-click Send and choose {string}', async function (this: ThreadbearWorld, item: string) {
   await this.app.do({ cmd: 'composer-menu', menu: 'send', click: item });
+});
+
+Then('the runner received {string} at {string} speed', async function (this: ThreadbearWorld, text: string, speed: string) {
+  const end = Date.now() + 5000;
+  for (;;) {
+    const out = await this.app.do({ cmd: 'mock', method: 'lastSendSpeed', params: {} });
+    const sent = JSON.parse(out.slice(out.indexOf('{')));
+    if (sent.text === text || Date.now() > end) {
+      assert.deepEqual(sent, { text, speed });
+      return;
+    }
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
 });
 
 Then('the schedule editor is open on a new schedule that sends {string}', async function (this: ThreadbearWorld, text: string) {
@@ -371,11 +415,25 @@ Then('the schedule is set to send once, a minute after {string}\'s 5-hour window
   assert.equal(Date.parse(editor.at), Date.parse(reset) + 60_000);
 });
 
-When('I open the Send later menu beside Send', async function (this: ThreadbearWorld) {
-  await this.app.do({ cmd: 'click', title: 'Send later' });
+When('I open the Send menu from the corner arrow', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'click', title: 'More send options' });
 });
 
-Then('the Send later menu offers {string} and a time for when tokens reset', async function (this: ThreadbearWorld, item: string) {
+Then("there's no corner arrow on Send", async function (this: ThreadbearWorld) {
+  const deadline = Date.now() + 5_000;
+  for (;;) {
+    try {
+      await this.app.do({ cmd: 'click', title: 'More send options' });
+    } catch (e) {
+      if (e instanceof Error && /no button called/.test(e.message)) return;
+      throw e;
+    }
+    if (Date.now() > deadline) assert.fail('the corner arrow is still visible on Send');
+    await new Promise((r) => setTimeout(r, 250));
+  }
+});
+
+Then('the Send menu offers {string} and a time for when tokens reset', async function (this: ThreadbearWorld, item: string) {
   const out = await this.app.do({ cmd: 'context-menus' });
   assert.ok(out.includes(item), out);
   assert.match(out, /Send when tokens reset \((?!time not known)/);

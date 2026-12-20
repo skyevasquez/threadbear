@@ -13,21 +13,23 @@ export function reviewHeading(r: LabReviewLedger): string {
   const who = r.independent ? `Reviewed by ${name}` : `Reviewed by a fresh ${name} session`;
   const rounds = r.rounds > 1 ? `, ${r.rounds} rounds` : '';
   const open = r.findings.filter((f) => !f.outcome || f.outcome === 'left').length;
-  const result = r.unstructured
-    ? 'see its reply'
-    : r.unchecked
-      ? 'last fixes not re-reviewed'
-      : r.passed
-        ? r.findings.length
-          ? 'passed'
-          : 'nothing found'
-        : open > 0
-          ? `${open} open`
-          : 'all answered';
+  if (r.unstructured) {
+    if (!r.findings.length) return 'Not reviewed · No verdict received';
+    return 'Review incomplete · Missing verdict' + (open ? ` · ${open} open` : '');
+  }
+  const result = r.unchecked
+    ? 'last fixes not re-reviewed'
+    : r.passed
+      ? r.findings.length
+        ? 'passed'
+        : 'nothing found'
+      : open > 0
+        ? `${open} open`
+        : 'all answered';
   return `${who}${rounds}: ${result}`;
 }
 
-export type Outcome = 'fixed' | 'disputed' | 'left' | 'none';
+export type Outcome = 'fixed' | 'disputed' | 'left' | 'parked' | 'none';
 
 /** What was done about a finding, as its mark and word. */
 export function outcomeOf(f: ReviewFinding): { kind: Outcome; word: string } {
@@ -38,6 +40,8 @@ export function outcomeOf(f: ReviewFinding): { kind: Outcome; word: string } {
       return { kind: 'disputed', word: 'Disputed' };
     case 'left':
       return { kind: 'left', word: 'Left for you' };
+    case 'parked':
+      return { kind: 'parked', word: 'Set aside' };
     default:
       return { kind: 'none', word: 'No answer' };
   }

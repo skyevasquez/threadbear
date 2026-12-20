@@ -75,7 +75,11 @@ dashboard panel.
   kind (`phone` or `browser`). Since API 6 the Mac app issues them through
   the runner instead: `sync:issueToken`, `sync:listTokens` and
   `sync:revokeToken` take the runner key (docs/protocol/moves.md "Devices"), so
-  pairing needs no Convex CLI.
+  pairing needs no Convex CLI. A command a token queued keeps it
+  (`issuerTokenId`), and its runner is handed it and may take it only while
+  that token is good (`commandSender.ts senderGone`, Daybreak 242); revoking a token
+  fails what it left waiting (`sync:dropSenderCommands`), as an hourly cron
+  does for tokens that ran out (`sync:dropExpiredSenders`).
 - `runner/src/sync.ts`: the mirror, documented in docs/protocol/moves.md
   ("Sync"): on with `sync.url` in `runner.json` and `secrets/convex-key`;
   threads, messages (all of them, backfilled once), the pending
@@ -174,6 +178,9 @@ all meet. So:
   update to main (cut to fit from a runner key, dropped from a box's), which
   the main key reads the same way and fixes on the main Mac
   (docs/dev-tools.md).
+- It also takes `screen` (API 132 and 133, the runner screens experiment,
+  taken out on 19 Dec 2026), so an older runner's heartbeat isn't refused,
+  and drops it: it isn't kept or listed any more.
 - `convex/version.ts` has `API_VERSION`, returned by `sync:heartbeat` and
   `phone:me`. Bump it when a client starts relying on something new, along
   with `BACKEND_API_VERSION` in `runner/src/sync.ts` (a unit test keeps them
@@ -181,15 +188,10 @@ all meet. So:
   says "Update it on the Mac" when the backend is below
   `BackendCompatibility.minimumAPIVersion` (ThreadbearKit).
 
-Project coordinators (API 102) add optional `coordinatorProjectId` to the
-phone thread and sidebar index rows so desktop knows which project home to open.
-Quiet coordinators sort through the ordinary sections (Hibernating when idle,
-Inbox when they need you, Running while working, Starred when starred). Older
-backends receive ordinary thread rows without the field; older apps still move
-idle coordinators to Hibernating via `waitState: "hibernating"` and
-`view: "hibernating"`. The phones and website can read and message a coordinator
-and answer its questions. The experiment's project home, editable project state
-and setup controls are initially in the Mac app.
+From API 102 the backend takes an optional `coordinatorProjectId` on thread
+and sidebar index rows. It was for project coordinators, removed on 16 Dec
+2026: runners no longer send it, and a row that still has one is an ordinary
+thread.
 
 ## 6. The phone's API
 
@@ -281,8 +283,10 @@ Queries:
   (`origin: "runner"`) carries `wakeReason` (API 98), why it sent it in a
   few words ("Codex answered"), so the phones and the website say it on
   the divider before the turn it started ("5 min later · Codex
-  answered"), as the Mac does. It reads Convex alone, so it works
-  while the Mac is asleep. The website watches only the newest 30 with it and
+  answered"), as the Mac does. A note carries `noteCard` (API 149), what
+  its pill shows (kind, `warning`, headline, detail, facts; docs/protocol/moves.md,
+  "Messages"); one without it is drawn as a plain pill of its words. It
+  reads Convex alone, so it works while the Mac is asleep. The website watches only the newest 30 with it and
   reads older pages once, with `beforeSeq` (`web/src/transcript.ts`). The
   iPhone does the same with an 80-row live page and chunks of 200
   (`MessageHistory.swift`), watching `phone:images` from the first row read
@@ -315,7 +319,11 @@ Queries:
 - `phone:cancel({ token, commandId })` (API 57) → `true` if the send was
   still pending and is now `failed` with note "Cancelled" (its photos
   deleted), `false` once the runner has taken it. `sync:takeCommand` checks
-  `pending` in its own transaction, so only one of the two wins.
+  `pending` in its own transaction, so only one of the two wins. Only the
+  token that sent it may: every command a token queues keeps it
+  (`issuerTokenId`, 7 Dec 2026, Daybreak 240), and any other token, or any
+  token on a row from before that, gets `ConvexError({ kind: "forbidden" })`
+  and the send and its files stay. `phone:waiting` still lists every token's.
 
 Since API 16, `phone:search({ token, text })` returns up to 30 archived
 thread rows whose title or last reply has those words (Convex full-text
@@ -338,8 +346,17 @@ Mutations, each returning a `commandId`. The owning runner takes it
 within a second or two while it's online (state `taken`, then `done` or
 `failed` with a `note`); while it's offline the command waits as
 `pending`, for up to 14 days (then `failed`, `sync:pruneFiles`). At most
-200 commands, or 8 MB of them, wait for one runner; past that the next is
-refused with `{ kind: "tooMany" }` until it takes some. A `runnerId` the
+200 commands, or 8 MB of them, wait for one runner, and at most half of
+either from one sign-in; past that the next is refused with
+`{ kind: "tooMany" }` until it takes some. And each sign-in
+may send 200 every ten minutes and 2,000 a day, every kind counting (a send
+later cancelled included, a markSeen already covered not), and the deployment
+takes 600 and 6,000 in all (`SEND_LIMITS` in `convex/phone.ts`, Daybreak 247's
+follow-up); past one it's `{ kind: "rateLimited" }`, "Too many sent for now.
+Try again in N minutes", and nothing is written. Photo upload URLs also have
+a deployment-wide ceiling (180 an hour, 900 a day) beside each sign-in's, and
+a sign-in registers at most 20 new push addresses a day (100 for the
+deployment; refreshing its own is free). A `runnerId` the
 phone names must be one that has heartbeated (or `"any"`), else
 `{ kind: "notFound" }`:
 
@@ -382,7 +399,9 @@ phone names must be one that has heartbeated (or `"any"`), else
   once the runner has finished it.
 - `phone:update({ token, threadId, change })` where `change` is one of
   `{ snooze: { until?, untilRestart? } }`, `{ wake: true }`, `{ archive:
-  true }`, `{ unarchive: true }`, `{ markSeen: true }`, `{ title }`,
+  true }`, `{ unarchive: true, verdict? }` (API 156: `verdict:
+  "shouldHaveShown"`, Quiet inbox's "Should've shown me" from an archive
+  note's button), `{ markSeen: true }`, `{ title }`,
   `{ star }`, or (API 107) `{ accountId?, poolId?, provider?, model?,
   effort? }`.
 - `phone:setViewing({ token, apnsToken, threadId, open })` (no API number):
@@ -427,6 +446,18 @@ phone names must be one that has heartbeated (or `"any"`), else
   `phone:webPushKey({ token })` → `{ vapid }`, made once and kept in
   `webPushVapid`. An iPhone sends no platform. A phone token
   keeps at most 5 registrations; a new one past that replaces its oldest.
+  A push address another live token registered moves to this token only
+  when `pushKey` matches the one it was registered with (proof it's the same
+  install: its keychain key survives a reinstall and a re-pair) and this
+  token was paired after that one (a late registration from an older pairing
+  can't move it back); otherwise `{ kind: "forbidden" }` and the row stays as
+  it was. A row whose token is revoked, expired or gone, or that has none,
+  gets no pushes and counts as no registration: a new one replaces it and
+  keeps nothing of it. Apple tokens are kept in lower case and UnifiedPush
+  endpoints as the URL parser writes them (no fragment), so the same phone
+  can't be registered twice by writing its address differently.
+  `phone:setNotifications` and `phone:setViewing` only change this token's
+  own row: another's is treated as unregistered (Daybreak 241, 7 Dec 2026).
   Revoking a token takes effect in that one small write (its phones get no
   more pushes at once, `devices:targets`); their rows are deleted after, 100
   a run (`tokens:dropDevices`). A push arrives when a thread starts needing Mike,
@@ -467,6 +498,14 @@ first. The lessons are Agent Archive's:
   keeps equal).
   Deploy and admin keys (`CONVEX_DEPLOY_KEY`, `adminKey`) are recognized by
   name, including values without digits or a recognizable token prefix.
+  Rules v3 (4 Dec 2026, found by `cut-safety-property.test.ts` and a cross-lab
+  review): a connection URL with a digit, dot or dash glued before its scheme
+  (`1.postgres://`), an empty user (`redis://:pw@host`) or an `@` in its
+  password, and a credential's name after a dot or bracket
+  (`obj?.accessToken = "..."`, `...password=`) were left as they were, and a
+  secret inside a quoted value under a harmless name
+  (`options="user=a password=..."`) went unread. A URL's password stops at
+  `?` and `#`, and `token===expected` isn't an assignment.
 - **One way up.** Agent Archive's tool output over 64 KB took a path the backend
   didn't scrub, and was never replaced. Here it's one wrapper on `ConvexSync.post`
   and a generic walk over every field, and the backend's `clean()` in each mutation.
@@ -578,6 +617,68 @@ For anything new that reads or writes Convex, from the I/O thread's report
 A machine's own threads stay on loopback, so most of Mike's reading costs
 nothing.
 
+## Archive text (API 151, 18 Dec 2026)
+
+Stage 2 of docs/archive-search-plan.md, behind the `archiveSearch`
+experiment. The runner uploads each thread's scrubbed text as files in
+`runner/src/archive-format.ts`'s format (`convex/archive.ts`,
+`convex/archiveFiles.ts`):
+
+- `archiveUploads`: one-hour tickets from `archive:textUploadUrl` for
+  the `/archive/upload` route, kept by hash for a day whatever becomes of
+  their file (the hourly count of 600 counts them); unattached files are
+  swept by `pruneTextUploads` from `pruneFiles`, or straight away by
+  `archive:discardText` when the rest of a stretch didn't go up. Each
+  says its `kind` (stage 3), `text` or `index`, set at the ticket (none,
+  stage 2's, is text); a discarded or swept one counts its own kind down.
+- `archiveText`: one row per file (thread, sequence range, part of
+  parts, rules and format versions, real size from `_storage`). In
+  `storageInUse`, cleared with the thread (`clearRows`, file and all),
+  carried by a move (`rehomeText`), purged with its runner. Stage 3:
+  `uploadedBy`, the runner that uploaded it (a move never changes it), and
+  `rev`, the deployment's `rev` counter when it was recorded (none, stage
+  2's, is 0).
+- `archiveMarks`: each thread's "uploaded up to" sequence number, rules
+  version and `holes` (stretches nobody will upload again; `mixed` on one
+  joined past 100, which may hold some stored text), and from API 152
+  `high`, how far the runner's stored text of it has reached (only a
+  stretch of its own with files raises it; a move clears it as it reaches
+  the thread's text, and files the move gives the new runner count as its
+  own after that). `addText` accepts
+  only a range starting just after it, or further with `gap`;
+  `archive:textThread` gives one thread's mark, or why it won't take any,
+  before a runner uploads anything of a thread with no mark. A drop with
+  `keep` (152) leaves the mark at -1 with its `high` instead of deleting it.
+  Stage 3: `rev`, that of the thread's last recorded stretch (files or
+  none), kept through a drop to -1 and a move.
+- `archiveCounters` (stage 3): `rev`, one more for every `addText`
+  stretch recorded, deployment-wide, and `num`, the last thread number
+  given. One document each, so two `addText` calls at once conflict and
+  Convex runs one again (all of it, so nothing is half done).
+- `archiveNums` (stage 3): each thread's number, given by `addText` or
+  `archive:nums` when it has none and never given to another thread. It's
+  the thread's, not the runner's: a move keeps it; deleted with the
+  thread's rows (`clearRows`) and its runner's purge.
+- `archiveUsage`: bytes (each file at least 4 KiB) and files per runner;
+  the deployment total is their sum, held to the text limit and 50,000
+  files. A runner key uploads only once `archive:allowTextUploads` (owner only)
+  allows it, up to 300 MiB and 20,000 files; a new, revoked or audited
+  key loses that. None of it counts against the picture allowance.
+  Stage 3: `indexBytes` and `indexFiles`, the runner's index uploads,
+  counted apart (`countArchive` with its kind) but summed with the text
+  against the limit; `usage.indexCeiling` is 1.1 times the limit.
+- `archiveSettings` (API 152, 19 Dec 2026): the owner's text limit `L`
+  (`archive:setLimits`, `archive:textLimits`, `tb archive limits`), 450 MiB
+  when there's no row: with the 64 MiB re-send margin, two runners'
+  150 MiB of pictures and a move's 120 MiB, 979,369,984 bytes, under the
+  free plan's 1 GB. New text stops at `L`; a re-send (a stretch past its
+  mark's `throughSeq` and up to its `high`, by the mark) may go 64 MiB and
+  2,000 files past it, one margin for the deployment, and its file is
+  deleted an hour after it came if nothing names it; drops are never
+  checked. The runner stops its backfill itself at 65%.
+
+Files are never served by URL. Box keys get none of these calls.
+
 ## Usage and the free plan (2 Nov 2026)
 
 Measured for release card 6b (thread 4b8626ed) before the repo goes public,
@@ -610,7 +711,9 @@ what it can count: the bytes of every mutation it sends, by day, kept for 30 day
 `convex-use.json`. On Mike's deployment (13 Nov, 15 minutes of prod logs) all reads
 and writes came to 1.7 times what runners wrote, so the I/O estimate is twice what
 was sent; stored tool output is what full sync sent in 30 days, plus a third. A first
-month is scaled up from the days it has. `tb status` shows both, and past 70% of
+month is scaled up from the days it has, except the first day, which counts once:
+it holds a new Mac's initial upload of existing threads, and scaling that up warned
+of gigabytes a month from a one-time upload. `tb status` shows both, and past 70% of
 Free's 1 GB of I/O or 0.5 GB of storage it warns (and says so to the app when it
 connects), suggesting `"sync": { "full": false }` (if full sync is on; if it's
 off, that what it sent before still counts for 30 days) or a paid plan, and
@@ -830,6 +933,15 @@ Confirmed live on 5 Nov: `phone:threadsSince` costs 2.4 KB a run against
 `phone:threadsAt`'s 37.5 KB. Next: `sync:schedules`, 160 KB a run, as each
 schedule write makes every runner read all 113 rows, 61 of them finished
 one-offs. It could follow only what changed, as the inbox does.
+
+On 6 Dec `sync:sharedUsage` was the biggest steady cost left, 44 MB a day on
+Mike's four runners: each 5-minute poll read every other runner's `accounts`
+rows, 58 KB of which 48 KB was model lists and 5 KB the readings it wanted. It
+now reads `usageReadings`, a copy of each row's reading alone that
+`setAccounts` and `upsertAccounts` keep in step. The first of those on a
+deployment fills it from `accounts` and marks it in `backendMarks`
+(`usage-readings-filled`); until then it reads `accounts` as before. A runner
+with no other runner (a free account's usual case) read next to nothing either way.
 
 Not urgent: messages are kept forever, so storage grows about 10 MB a month
 for a typical user. Dropping the messages of threads archived more than a

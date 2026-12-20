@@ -4,11 +4,12 @@
 // is the Runner; runner.ts puts them on its prototype.
 import { neutraliseCopied, realCopy } from '../real-copy.ts';
 import { openCardEvents } from '../open-cards.ts';
+import { movingFreezes } from '../moves.ts';
 import type { Runner } from '../runner.ts';
 import type { RunnerPart } from './part.ts';
 import type { PersistedEvent, ThreadSummary } from '../protocol.ts';
 import { ErrorCode, RpcError } from '../protocol.ts';
-import type { ThreadRecord } from '../store.ts';
+import { retiredHelper, type ThreadRecord } from '../store.ts';
 import type { Drain, ThreadState } from '../runner.ts';
 import { DRAIN_AGENT_MS, DRAIN_BACKGROUND_MS, DRAIN_CARD_WAIT_MS, DRAIN_CHECK_MS, DRAIN_MAX_OLD_MS, DRAIN_SETTLE_MS } from './timings.ts';
 import { newRuntime } from './runtime.ts';
@@ -19,7 +20,7 @@ import { runningSession } from '../cli-session.ts';
 // how long it reads before giving up: the primary has stopped waiting by
 // then (handover.ts OPEN_CARDS_DEADLINE_MS, 5 s).
 const OPEN_CARDS_CHUNK = 1_000;
-export const OPEN_CARDS_SCAN_MS = 6_000;
+const OPEN_CARDS_SCAN_MS = 6_000;
 
 // How long a handover waits for an archive's worktree cleanup (letGo).
 // Removing a big worktree can take a while, and a git change still running
@@ -28,7 +29,7 @@ export const OPEN_CARDS_SCAN_MS = 6_000;
 const CLEANUP_WAIT_MS = 10 * 60_000;
 
 // What the agent is told on the new runner when its cards lapsed (lapseCards).
-export function lapsedCardsMessage(titles: string[]): string {
+function lapsedCardsMessage(titles: string[]): string {
   const one = titles.length === 1;
   return [
     `Threadbear updated while ${one ? 'this request of yours' : 'these requests of yours'} waited for an answer, so ${one ? 'it' : 'they'} lapsed unanswered and your turn was stopped:`,
@@ -97,6 +98,7 @@ export const handoversPart = {
     this.netTimer?.cancel();
     this.netTimer = undefined;
     for (const st of this.threads.values()) {
+      st.rt.eventTimer?.cancel();
       st.rt.ciTimer?.cancel();
       st.rt.ciTimer = undefined;
     }
@@ -364,6 +366,8 @@ export const handoversPart = {
       this.log.warn('a handed-over thread is gone', { threadId });
       return undefined;
     }
+    // As at start: left on disk, not loaded.
+    if (retiredHelper(rec)) return undefined;
     // Neutralised like the ones loaded at start (real-copy.ts).
     const copy = realCopy(this.store.home);
     if (copy) this.store.save(neutraliseCopied(rec, copy.work));
@@ -373,8 +377,17 @@ export const handoversPart = {
     if (w && w.unvouched === true && typeof w.path === 'string' && !w.removedAt) this.patchTrust.unvouch?.(w.path);
     rec.lastSeq = this.store.log(rec.id).lastSeq;
     const st: ThreadState = { rec, rt: newRuntime(Date.parse(rec.lastActivityAt) || 0) };
+    if (movingFreezes(rec.moving)) st.rt.moving = { ...rec.moving! };
     this.threads.set(rec.id, st);
     this.promoteLegacyReview(st);
+    // Held on the old runner, with holds switched off here (runner/outside.ts).
+    if (rec.outside) {
+      try {
+        this.dropOutsideHold(st);
+      } catch (e) {
+        this.log.warn('kept a hold the setting would drop', { threadId: rec.id, error: String(e) });
+      }
+    }
     // A thread that was busy on the old runner comes across here, not at
     // start, so it learns its "You: ..." line here too.
     // As at start, one record that trips recovery costs that thread its
@@ -405,7 +418,11 @@ export const handoversPart = {
     this.armSnoozeTimer();
     this.armRoomTimer();
     this.armNetTimer(true);
+    this.resumeEventWatch(st);
     this.resumeRunsWait(st);
+    // Waiting on a thread here for something in particular: that thread's
+    // look since may have come while this wait was over there, unseen.
+    this.askAboutWaits(st);
     this.log.info('adopted a thread', { threadId, crashed: Boolean(opts.crashed), queued: rec.queue.length });
     return this.summary(st);
   },

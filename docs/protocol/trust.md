@@ -99,20 +99,24 @@ through a patch. That is what the rest of this section holds.
   without it and says why. The rule is read once as the runner starts.
 
 **Who can change a trusted repo's patches.** Nothing below Full access
-can write a `.threadbear` folder, in any folder or worktree: not its
+may write a `.threadbear` folder, in any folder or worktree: not its
 files, and not the folder itself (making, renaming or linking one).
-Everything a patch can load is in it (below).
+Everything a patch can load is in it (below). The tools are refused it,
+and where more could write one a change is caught instead (the last
+item). A Claude shell below Full isn't confined (Mike, 17 Dec 2026): on
+Linux and Windows its whole session is such a window, but on a Mac it
+isn't, so there a shell below Full can write a patch folder without
+anything noticing. That is part of the same-user gap SECURITY.md
+accepts; in Auto, Claude's classifier is told never to write one.
 
 - Claude: in Ask, Auto and Plan an Edit, Write, MultiEdit or
   NotebookEdit into a `.threadbear` folder is denied (`inPatchFolder` and
   `PATCH_FOLDER_REFUSED` in `src/code-writes.ts`; a path starting `~` is
   checked both as home's and as a folder named `~`), as is an MCP tool that
-  isn't Threadbear's with a `.threadbear` path in its input. The
-  sandbox's `denyWrite` gets `/**/.threadbear` on a Mac (Seatbelt takes
-  the glob: a shell can't write, make, link or rename one anywhere), and
-  on Linux, where bubblewrap takes only paths, the `.threadbear` of the
-  thread's folder, each folder above it and home. A session whose
-  settings lost one doesn't start (`unsafeSecretsSandbox`).
+  isn't Threadbear's with a `.threadbear` path in its input. Its shell
+  isn't sandboxed (Mike, 17 Dec 2026): in Auto, Claude's classifier is
+  told never to write one (`src/auto-mode-rules.ts`), and on a Mac
+  nothing else stops or notices one (above).
 - Codex: below Full, a file change into a `.threadbear` folder (by its
   paths or its `grantRoot`) and an old-style patch call are declined
   (`src/adapters/codex/approvals.ts`).
@@ -123,8 +127,9 @@ Everything a patch can load is in it (below).
   (`src/patch-exposure.ts`). The runner keeps a record of the windows in
   which an agent below Full access could have written somewhere unchecked:
   each Claude edit or outside MCP call from its hook to its result (on
-  Linux and Windows the whole session below Full, as the sandbox there
-  can't name every `.threadbear` or there's none), a Codex turn from its
+  Linux and Windows a Claude session's whole time below Full, as they
+  always were; on a Mac not, as when Claude's sandbox covered its shell
+  there, so a Mac shell's write isn't caught), a Codex turn from its
   first accepted write, command, permission or outside MCP call, and an
   ACP turn from its first allowed call past reading (left open past the
   turn while background shells or subagents it started run, as a Codex
@@ -149,7 +154,14 @@ Everything a patch can load is in it (below).
   any window since, so a change there while a lower access agent ran
   always asks again, as does any window at all for a folder too big to
   read whole. The wait holds until you
-  trust the repo again.
+  trust the repo again, or until Threadbear makes a worktree there afresh
+  from a main it landed or fetched itself (a new slot, or a spare reset to
+  main) and its `.threadbear` holds exactly that commit's files, each
+  hashed afresh against its blob, and the commit and trees on the way
+  against their ids, nothing more (no link, no submodule):
+  the look then starts from that moment, less two seconds for a coarse
+  disk (THREADBEAR-3P). Not on Windows, where it goes by what the
+  folder holds. A held folder's record is never dropped to make room.
 - A worktree moved in from another Mac (below, "Moving a thread") waits
   with "This worktree came from another Mac with changes to what
   Threadbear trusts" until you trust it as it is.
@@ -408,7 +420,15 @@ defines, a `.env` beside `bun` that sets `NODE_OPTIONS` or the like (read
 for the names only, never kept), `npm start` with no start script, an
 import of a file that isn't there (Bun and tsx load `x.ts` for `./x.js`),
 and `this` in a plain function of a script that isn't an ES module
-(globalThis, in sloppy mode). `node:process` imported whole,
+(globalThis, in sloppy mode). Whether a `.js` is one is read from the
+nearest `package.json`, only for such a script, through the look's own
+reads: hashed with the script, watched (one turning up nearer counts),
+and one over 1 MB isn't read at all and fails closed (Daybreak 254).
+Every read of a file for trust (`readUpTo` in `src/script-trust.ts`) takes
+at most the cap and a byte from one open file, whatever its size says,
+opened without waiting, and reads nothing but a plain file (a pipe or
+device fails closed); the settings, `.mcp.json` and agent and skill files
+are held to 32 MB, and a tsconfig's comments come out in one pass. `node:process` imported whole,
 `globalThis.process` as a value, `process.mainModule`, `module.children`,
 `module.parent`, `require.main` and `require.cache`, `import.meta` handed
 on whole, and `node:sqlite` count as loading code by a name worked out as
@@ -673,6 +693,15 @@ patch trust's store and rules.
   (`settingSources: ["user", "local"]`, home named as an extra directory
   for its CLAUDE.md), as the project source would have Claude pick up the
   `.claude/skills` of any folder under home as the agent works there.
+  Similarly, a non-git container folder (a folder outside any git checkout
+  with no `.claude/settings.json`, `.claude/settings.local.json`,
+  `.mcp.json`, `.claude/agents`, `.claude/commands`, `.claude/skills`,
+  `.claude/rules`, `.claude/CLAUDE.md`, `CLAUDE.local.md`, or ancestor
+  `CLAUDE.md` up to home) that holds nested git repositories or more than
+  500 subfolders stops the nested-skills walk early and starts Claude
+  without project or local settings (`settingSources: ["user"]`, with the
+  folder named as an extra directory for its `CLAUDE.md`), with no
+  `patches` entry or thread `system.note`.
   Frontmatter is read as top-level keys at the left margin.
 - Otherwise the hash covers those parts, by file, and every file inside
   the repo that they reach: each word in them that is a file there, with
@@ -761,6 +790,11 @@ patch trust's store and rules.
 - What a command reaches is hashed up to the top of the repo, or of the
   outer repo when an `.mcp.json` or `.claude` folder above the thread's
   folder is in one (a thread in a submodule).
+- Once trusted they load in every mode, as in Claude Code (Mike, 19 Dec
+  2026). From 13 to 19 Dec they loaded only on Full access (Daybreak
+  253: a hook runs in the session as soon as it fires, so below Full a
+  shell could rewrite what it runs before the next message's look). That
+  is now an accepted gap under SECURITY.md's same-user boundary.
 - An agent's Edit or Write to one of the settings files trusts them as it
   leaves them; to a script they name, only when an earlier version was
   trusted, as with a patch's helpers. Either only with the file as that
@@ -776,8 +810,12 @@ outside Full access, of a file Threadbear runs by itself always asks: a patch fi
 home's included, which is trusted whatever it holds), anything under
 `~/.threadbear`, a file a patch the runner has hashed covers (a helper, a
 script it names, one it names that isn't there yet), `.claude/settings*.json`
-(home's too), an `.mcp.json`, a script the thread folder's Claude settings
-name, the runner's own data dir (`patch-trust.json` is the trust itself),
+(home's too), an `.mcp.json`, any file in an added agent plugin's folder
+(its skills and MCP servers, used once trusted again: Daybreak 249), a
+script the thread folder's Claude settings name, the runner's own data dir (`patch-trust.json` is the trust itself),
+where a link straight in it leads and the email watcher's scripts with
+their folders (`protectedOutside`, secrets-guard.ts; a Claude thread's edit
+of those is refused outright, as of the data dir),
 every file a schedule's check on this runner reaches from its folder (the
 check's scripts, what they run in turn, absolute and linked ones, one it
 names that isn't there yet; a check still running though its schedule was changed or deleted since,
@@ -868,6 +906,7 @@ access none of this changes anything.
 | `convex` | a folder with `convex/` and a `package.json` or `convex.json` beside it (a bare folder called `convex` isn't enough) | `convex.dashboard`, a `url` panel: `https://dashboard.convex.dev/d/<name>` for the `CONVEX_DEPLOYMENT` in `.env.local` (then `.env`), `http://127.0.0.1:6790` for an anonymous local deployment, the dashboard's front page with no deployment yet. A cloud deployment's panel also has `convex`, with the deployment's URL from the `.env.local` (then `.env`) line ending `CONVEX_URL` (`CONVEX_URL`, `VITE_CONVEX_URL`, ...). Only those lines of the file are read, and a file over 64 KB is skipped as if it weren't there |
 | `xcode` | a folder with an `.xcodeproj` or `.xcworkspace` | `xcode.simulator`, an `image` panel drawn by `panels.render` |
 | `worktree` | a thread with a worktree of its own (see Worktrees) | no panel: the action `worktree.land`, "Land", which runs `tb land` |
+| `council` | a thread whose council is running, or one waiting on the user with a choice while the `council` experiment is on (threads.md, "A council") | no panel: while one runs, the prompt actions `council.finish`, "Finish now", and `council.stop`, "Stop council", which send `/council finish` and `/council stop`; on a card with a choice, `council.ask`, "Ask the council", whose message asks the thread's agent to put the open question to the council |
 
 A client shows what it can: a `url` panel in a web view, an `image` panel
 by asking `panels.render` now and then while it's on screen, a `list`

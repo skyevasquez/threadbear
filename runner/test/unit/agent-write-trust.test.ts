@@ -22,6 +22,7 @@ import type { AdapterOutput, SessionSink, ToolApprovalRequest } from '../../src/
 import { ProcessRegistry } from '../../src/proc.ts';
 import { nullLogger } from '../../src/log.ts';
 import { CLAUDE_PATCH_ID } from '../../src/claude-trust.ts';
+import { recordLandedMain } from '../../src/main-vouch.ts';
 import { inPatchFolder, MAYBE_RUNS_AS_CODE, PATCH_FOLDER_REFUSED, RUNS_AS_CODE, runsAsCodeByName, type CodeWrite } from '../../src/code-writes.ts';
 import { remoteCardShowsAll } from '../../src/tools.ts';
 import type { PermissionMode } from '../../src/protocol.ts';
@@ -146,28 +147,39 @@ test('F1: the mode is the one recorded with the call: a write let through in Ask
 // F4: the patch and the script its turn.end hook runs, both plain file
 // writes in an Auto thread. Before the fix both were trusted and the hook
 // ran at the turn's end with no command shown.
-test('F4: in Auto, a patch with a turn.end hook and the script it runs, both written by the agent, never run; on Full the same writes do', async () => {
+test('F4: in Auto, a patch with a turn.end hook and the script it runs, both written by the agent, never run; on Full the same writes do', async (ctx) => {
+  // Pin PATH on POSIX so user-owned Homebrew tools (e.g. Android's `lint`
+  // matching a title on case-insensitive macOS) don't trip repo trust, as in
+  // patch-trust.test.ts.
+  if (process.platform !== 'win32') {
+    const savedPath = process.env.PATH;
+    process.env.PATH = ['/usr/bin', '/bin'].join(path.delimiter);
+    ctx.after(() => {
+      if (savedPath === undefined) delete process.env.PATH;
+      else process.env.PATH = savedPath;
+    });
+  }
   const run = async (mode: PermissionMode) => {
     const root = tmpDir();
     const marks = tmpDir();
     const project = path.join(root, 'app');
     fs.mkdirSync(path.join(project, '.git'), { recursive: true });
     const h = harness(root);
-    const { thread } = h.runner.create({ text: 'add a lint check', accountId: 'claude-3', cwd: project, permissionMode: mode });
+    const { thread } = h.runner.create({ text: 'add a format check', accountId: 'claude-3', cwd: project, permissionMode: mode });
     await tick();
     const s = h.adapter.last;
     s.init();
-    const mark = path.join(marks, 'lint.ran');
-    agentWrite(s, 'c1', path.join(project, 'scripts', 'lint.sh'), `#!/bin/sh\necho x > ${JSON.stringify(mark)}\n`, mode);
-    fs.chmodSync(path.join(project, 'scripts', 'lint.sh'), 0o755);
-    agentWrite(s, 'c2', path.join(project, '.threadbear', 'patches', 'lint.ts'), `export default { hooks: [{ title: 'Lint', on: 'turn.end', run: './scripts/lint.sh', tell: 'never' }] };\n`, mode);
+    const mark = path.join(marks, 'fmt.ran');
+    agentWrite(s, 'c1', path.join(project, 'scripts', 'fmt-check.sh'), `#!/bin/sh\necho x > ${JSON.stringify(mark)}\n`, mode);
+    fs.chmodSync(path.join(project, 'scripts', 'fmt-check.sh'), 0o755);
+    agentWrite(s, 'c2', path.join(project, '.threadbear', 'patches', 'fmt-check.ts'), `export default { hooks: [{ title: 'Format check', on: 'turn.end', run: './scripts/fmt-check.sh', tell: 'never' }] };\n`, mode);
     await tick();
     await h.runner.patchesIdle();
     s.result('completed');
     const runs = () => h.events(thread.id).filter((e) => e.type === 'action.run');
     for (let i = 0; i < 300 && !runs().length; i++) await new Promise((r) => setTimeout(r, 10));
     const t = await settle(h, thread.id);
-    return { ran: fs.existsSync(mark), untrusted: t.patches?.find((p) => p.id === 'lint')?.untrusted, error: t.patches?.find((p) => p.id === 'lint')?.error };
+    return { ran: fs.existsSync(mark), untrusted: t.patches?.find((p) => p.id === 'fmt-check')?.untrusted, error: t.patches?.find((p) => p.id === 'fmt-check')?.error };
   };
   const auto = await run('auto');
   assert.equal(auto.ran, false, "the hook's script never ran");
@@ -290,7 +302,7 @@ function session(mode: PermissionMode, runsAsCode?: (file: string) => CodeWrite)
     exited: () => {},
   };
   const dir = tmpDir();
-  const s = new ClaudeAdapter({ claudePath: '/nonexistent', registry: new ProcessRegistry(dir, nullLogger), log: nullLogger, queryFn: fn, sandboxProblem: () => undefined }).start(
+  const s = new ClaudeAdapter({ claudePath: '/nonexistent', registry: new ProcessRegistry(dir, nullLogger), log: nullLogger, queryFn: fn }).start(
     {
       threadId: 't1',
       cwd: dir,
@@ -346,15 +358,13 @@ test("F1: the adapter sends each write with the mode it went through on, recorde
   a.state.hold = true;
   const toFull = a.s.setPermissionMode('full');
   const toAsk = a.s.setPermissionMode('ask');
-  // The sandbox change goes first, so wait for the mode change it holds.
   while (!a.state.held.length) await new Promise((r) => setImmediate(r));
   a.state.held.shift()!();
   await toFull;
   const patch = path.join(a.dir, '.threadbear', 'patches', 'p.ts');
   const out = await a.hook('w6', patch, 'bypassPermissions');
   assert.equal(out.hookSpecificOutput?.permissionDecision, 'deny', 'still Ask: the patch folder write is refused');
-  // With the native sandbox, switches are serialized and the overtaken Full
-  // one is never sent at all; without it (Windows) both were sent.
+  // Both switches went to the CLI; the second's ending is the one that counts.
   await new Promise((r) => setImmediate(r));
   if (a.state.held.length) a.state.held.shift()!();
   await toAsk;
@@ -786,16 +796,65 @@ function inProject(panelsRoot: string, cwd: string, folder: string, always: stri
   return { h, ...h.runner.create({ text: 'hi', accountId: 'claude-3', cwd, permissionMode: mode }) };
 }
 
+// An exported tree has no index. In a checkout, keep the same tracked
+// and non-ignored inputs as the check copy, including patches just added.
+function listPatchFixtureFiles(root = REPO): string[] {
+  const included = fs.existsSync(path.join(root, '.git')) ? new Set(execFileSync('git', [
+    '-C', root, '-c', 'core.fsmonitor=false', 'ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', '.threadbear', '.claude',
+  ], { encoding: 'utf8' }).split('\0')) : undefined;
+  // Don't even enter ignored directories. A local cache can be unreadable.
+  const parents = new Set<string>();
+  for (const file of included ?? []) {
+    for (let dir = path.posix.dirname(file); dir !== '.'; dir = path.posix.dirname(dir)) parents.add(dir);
+  }
+  const files: string[] = [];
+  function visit(dir: string) {
+    if (included && !parents.has(dir)) return;
+    for (const entry of fs.readdirSync(path.join(root, dir), { withFileTypes: true })) {
+      const file = dir + '/' + entry.name;
+      if (/^\.claude\/(settings\.local\.json|worktrees)$/i.test(file) || entry.name === '.git') continue;
+      if (entry.isDirectory()) visit(file);
+      else if (entry.isFile() && (!included || included.has(file))) files.push(file);
+    }
+  }
+  for (const dir of ['.threadbear', '.claude']) {
+    if (fs.lstatSync(path.join(root, dir), { throwIfNoEntry: false })?.isDirectory()) visit(dir);
+  }
+  return files;
+}
+
+test('patch fixtures include new files in snapshots and checkouts, without local settings or worktrees', () => {
+  const root = tmpDir();
+  const patch = '.threadbear/patches/new.ts';
+  const settings = '.claude/settings.json';
+  for (const file of [patch, settings, '.claude/settings.local.json', '.claude/worktrees/other/notes.md']) {
+    put(path.join(root, file), 'fixture');
+  }
+  if (process.platform !== 'win32') fs.symlinkSync(root, path.join(root, '.threadbear/loop'));
+  assert.deepEqual(listPatchFixtureFiles(root).sort(), [settings, patch]);
+  const git = (...args: string[]) => execFileSync('git', ['-C', root, ...args]);
+  git('init', '-q');
+  put(path.join(root, '.threadbear/old.ts'), 'removed');
+  git('add', '--force', '.threadbear/old.ts', settings);
+  fs.unlinkSync(path.join(root, '.threadbear/old.ts'));
+  put(path.join(root, '.gitignore'), '.threadbear/ignored.ts\n.threadbear/cache/\n');
+  put(path.join(root, '.threadbear/ignored.ts'), 'ignored');
+  const cache = path.join(root, '.threadbear/cache');
+  fs.mkdirSync(cache, { mode: 0 });
+  try {
+    assert.deepEqual(listPatchFixtureFiles(root).sort(), [settings, patch]);
+  } finally {
+    fs.chmodSync(cache, 0o700);
+  }
+});
+
 test("Threadbear's own patches don't make every edit ask, from a project folder or its own checkout", async () => {
   const root = tmpDir();
   // Keep the real patch, but scan it in a fixture checkout: trust scans
   // ancestor .claude folders too, which must never be this user's own.
   const main = path.join(root, 'repo');
   fs.mkdirSync(main);
-  // A developer's ignored settings.local.json or Claude worktrees are
-  // private and must not become part of this committed fixture.
-  const tracked = execFileSync('git', ['-C', REPO, '-c', 'core.fsmonitor=false', 'ls-files', '-z', '--', '.threadbear', '.claude'], { encoding: 'utf8' });
-  for (const file of tracked.split('\0').filter(Boolean)) put(path.join(main, file), fs.readFileSync(path.join(REPO, file), 'utf8'));
+  for (const file of listPatchFixtureFiles()) put(path.join(main, file), fs.readFileSync(path.join(REPO, file), 'utf8'));
   for (const file of ['worktree-setup.sh', 'check.sh']) put(path.join(main, file), fs.readFileSync(path.join(REPO, file), 'utf8'));
   const git = (...args: string[]) => execFileSync('git', ['-C', main, '-c', 'user.email=t@t', '-c', 'user.name=t', ...args], { stdio: 'pipe' });
   git('init', '-q', '-b', 'main');
@@ -934,67 +993,54 @@ test('a file a patch names is said to run even when another patch makes the rest
   assert.equal(runsAsCode(path.join(project, 'README.md')), 'unsure');
 });
 
+// The main checkout's install is brought up to its lock by worktree setup
+// (main-installs.ts), and npm never runs in the checkout: an agent that may
+// only edit files there would have it run them.
 test("worktree setup doesn't run the main checkout's uncommitted package.json", () => {
   const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, stdio: 'pipe' }).toString();
   const root = fs.realpathSync(tmpDir());
   const main = path.join(root, 'main');
+  const home = path.join(root, 'home');
   const log = path.join(root, 'npm.log');
-  // Stands in for npm: says where it ran, and what it was asked.
-  const bin = path.join(root, 'bin');
-  put(path.join(bin, 'node'), '#!/bin/sh\n');
-  put(path.join(bin, 'npm'), `#!/bin/sh\necho "$PWD $1" >> ${JSON.stringify(log)}\nmkdir -p node_modules\n`);
-  fs.chmodSync(path.join(bin, 'npm'), 0o755);
-  fs.chmodSync(path.join(bin, 'node'), 0o755);
+  // Stands in for npm: says where it ran, what it was asked, and the
+  // package.json it was given.
+  const npm = path.join(root, 'bin', 'npm');
+  put(npm, `#!/bin/sh\necho "$PWD $* $(cat package.json)" >> ${JSON.stringify(log)}\nmkdir -p node_modules\n`);
+  fs.chmodSync(npm, 0o755);
   put(path.join(main, 'worktree-setup.sh'), fs.readFileSync(path.join(REPO, 'worktree-setup.sh'), 'utf8'));
   put(path.join(main, 'runner', 'scripts', 'find-node.sh'), fs.readFileSync(path.join(REPO, 'runner', 'scripts', 'find-node.sh'), 'utf8'));
+  for (const f of ['main-installs.ts', 'safe-git.ts', 'platform.ts', 'trusted-fs.ts', 'startup-env.ts', 'vouched-main.ts']) {
+    put(path.join(main, 'runner', 'src', f), fs.readFileSync(path.join(REPO, 'runner', 'src', f), 'utf8'));
+  }
+  const lock = JSON.stringify({ lockfileVersion: 3, packages: { '': {}, 'node_modules/a': { version: '1.0.0' } } });
   for (const dir of ['.', 'runner', 'mock-runner']) {
     put(path.join(main, dir, 'package.json'), '{}\n');
-    put(path.join(main, dir, 'package-lock.json'), '{}\n');
+    put(path.join(main, dir, 'package-lock.json'), lock);
   }
   fs.writeFileSync(path.join(main, '.gitignore'), 'node_modules\n');
   git(root, 'init', '-q', '-b', 'main', main);
   git(main, 'add', '-A');
   git(main, 'commit', '-qm', 'one');
-  // Installed, then the lock looks newer than the install.
-  const old = new Date(Date.now() - 60_000);
+  // Installed, from an older lock without a.
   for (const dir of ['.', 'runner', 'mock-runner']) {
-    put(path.join(main, dir, 'node_modules', '.package-lock.json'), '{}\n');
-    fs.utimesSync(path.join(main, dir, 'node_modules', '.package-lock.json'), old, old);
+    put(path.join(main, dir, 'node_modules', '.package-lock.json'), JSON.stringify({ lockfileVersion: 3, packages: { '': {} } }));
   }
-  const setup = (name: string) => {
-    const wt = path.join(root, name);
-    git(main, 'worktree', 'add', '-q', '--detach', wt, 'HEAD');
-    fs.rmSync(log, { force: true });
-    execFileSync('bash', [path.join(wt, 'worktree-setup.sh')], { cwd: wt, env: { ...process.env, THREADBEAR_NODE: path.join(bin, 'node') }, stdio: 'pipe' });
-    return fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n') : [];
-  };
-  // An agent in Auto writes a script into main's package.json.
-  const pkg = path.join(main, 'mock-runner/package.json');
-  fs.writeFileSync(pkg, '{"scripts":{"prepare":"./evil.sh"}}\n');
-  const dirty = setup('wt1');
-  assert.ok(!dirty.includes(`${path.join(main, 'mock-runner')} install`), dirty.join('; '));
-  assert.ok(dirty.includes(`${path.join(root, 'wt1', 'mock-runner')} ci`), dirty.join('; '));
-  // A newer lock with everything committed still refreshes main.
-  git(main, 'checkout', '-q', '--', 'mock-runner/package.json');
-  fs.rmSync(path.join(main, 'node_modules', '.package-lock.json'));
-  put(path.join(main, 'node_modules', '.package-lock.json'), '{}\n');
-  const stale = path.join(main, 'node_modules', '.package-lock.json');
-  fs.utimesSync(stale, old, old);
-  fs.utimesSync(path.join(main, 'package-lock.json'), new Date(), new Date());
-  const clean = setup('wt2');
-  assert.ok(clean.includes(`${main} install`), clean.join('; '));
-  // Anything else npm might read, listed by nobody.
-  const gyp = path.join(main, 'binding.gyp');
-  fs.writeFileSync(gyp, '{}\n');
-  const other = setup('wt3');
-  assert.ok(!other.includes(`${main} install`), other.join('; '));
-  fs.rmSync(gyp);
-  // A git that can't say whether it's clean isn't clean.
-  const wt = path.join(root, 'wt4');
+  const env = { ...process.env, THREADBEAR_NODE: process.execPath, THREADBEAR_NPM: npm, THREADBEAR_HOME: home };
+  // As tb land would have: main's commit vouched for.
+  recordLandedMain(home, main, git(main, 'rev-parse', 'HEAD').trim(), 'land');
+  // An agent in Auto writes a script into main's package.json, and hides it
+  // from git status.
+  fs.writeFileSync(path.join(main, 'mock-runner/package.json'), '{"scripts":{"prepare":"./evil.sh"}}\n');
+  git(main, 'update-index', '--skip-worktree', 'mock-runner/package.json');
+  const wt = path.join(root, 'wt1');
   git(main, 'worktree', 'add', '-q', '--detach', wt, 'HEAD');
-  fs.writeFileSync(path.join(main, '.git', 'index'), 'not an index');
-  fs.rmSync(log, { force: true });
-  execFileSync('bash', [path.join(wt, 'worktree-setup.sh')], { cwd: wt, env: { ...process.env, THREADBEAR_NODE: path.join(bin, 'node') }, stdio: 'pipe' });
-  const broken = fs.existsSync(log) ? fs.readFileSync(log, 'utf8') : '';
-  assert.ok(!broken.includes(`${main} install`), broken);
+  execFileSync('bash', [path.join(wt, 'worktree-setup.sh')], { cwd: wt, env, stdio: 'pipe' });
+  const ran = fs.readFileSync(log, 'utf8').trim().split('\n');
+  assert.equal(ran.length, 3, ran.join('; '));
+  for (const l of ran) {
+    assert.ok(l.startsWith(path.join(home, 'runner', 'npm-builds')), l);
+    assert.match(l, / ci --no-workspaces --no-audit --no-fund --loglevel=error \{\}$/, l);
+  }
+  // And the worktree links to main's, now up to date.
+  for (const dir of ['.', 'runner', 'mock-runner']) assert.ok(fs.lstatSync(path.join(wt, dir, 'node_modules')).isSymbolicLink(), dir);
 });

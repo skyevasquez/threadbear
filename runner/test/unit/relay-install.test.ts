@@ -25,11 +25,12 @@ const json = (url: string | URL, { status, body }: Answer) => { const res = new 
 // /send taking only the newest. `hold`: registrations wait for it, so a test
 // can have two sends overlap.
 function fakeRelay() {
-  const relay = { key: undefined as string | undefined, keys: 0, registers: 0, sends: [] as { key: string; ok: boolean }[], hold: undefined as Promise<void> | undefined, failRegister: false };
+  const relay = { deployments: [] as string[], key: undefined as string | undefined, keys: 0, registers: 0, sends: [] as { key: string; ok: boolean }[], hold: undefined as Promise<void> | undefined, failRegister: false };
   globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
     const url = String(input);
     if (url === `${RELAY}/register`) {
       relay.registers++;
+      relay.deployments.push(JSON.parse(String(init?.body)).deployment);
       if (relay.hold) await relay.hold;
       if (relay.failRegister) return json(input, { status: 429, body: { error: 'too many new installs today' } });
       relay.key = `k_${++relay.keys}`;
@@ -347,4 +348,58 @@ test('push:notify marks a thread to clear only when an alert reached a phone', a
   const away = await call(w.actionCtx, push.notify, { threadId: 'T', held: true });
   assert.equal(away.sent, 2);
   assert.ok(t().alertedAt, 'delivered: one clear may take it down');
+});
+
+test('a relay status 0 or invalid response on one phone does not stop pushes or clears to later phones', async () => {
+  fakeRelay();
+  const w = await world(2);
+  const first = `${'a'.repeat(63)}0`;
+  const second = `${'a'.repeat(63)}1`;
+  const baseFetch = globalThis.fetch;
+  for (const mode of ['status0', 'invalid'] as const) {
+    const seenSend: string[] = [];
+    const seenClear: string[] = [];
+    globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url !== `${RELAY}/send` && url !== `${RELAY}/clear`) return baseFetch(input, init);
+      const { deviceToken } = JSON.parse(String(init?.body)) as { deviceToken: string };
+      (url.endsWith('/send') ? seenSend : seenClear).push(deviceToken);
+      if (deviceToken === first) {
+        return mode === 'status0'
+          ? json(input, { status: 200, body: { ok: false, status: 0, reason: 'timeout', gone: true } })
+          : json(input, { status: 200, body: { ok: true, gone: 'bad' } });
+      }
+      return json(input, { status: 200, body: { ok: true, status: 200 } });
+    }) as typeof fetch;
+    assert.deepEqual(await w.send(), { sent: 1, failed: 1 }, `${mode}: second phone still pushed`);
+    assert.deepEqual(seenSend, [first, second]);
+    assert.deepEqual(await call(w.actionCtx, push.clear, { threadId: 'T' }), { sent: 1, failed: 1 }, `${mode}: second phone still cleared`);
+    assert.deepEqual(seenClear, [first, second]);
+    assert.equal(w.rows('devices').some((d) => d.apnsToken === first), true, `${mode}: status 0 with gone must not drop device`);
+  }
+});
+
+test('push registration uses the Convex site even when public links have a custom domain', async () => {
+  const previous = process.env.CONVEX_CLOUD_URL;
+  const site = process.env.CONVEX_SITE_URL;
+  try {
+    for (const [publicSite, cloud, expected] of [
+      ['https://example.org', 'https://demo-123.convex.cloud', 'https://demo-123.convex.site'],
+      ['https://example.org', 'https://demo-123.eu-west-1.convex.cloud', 'https://demo-123.eu-west-1.convex.site'],
+      ['https://existing-123.convex.site', 'https://other-abc.convex.cloud', 'https://existing-123.convex.site'],
+      ['https://example.org', 'https://api.example.org', 'https://example.org'],
+    ] as const) {
+      const relay = fakeRelay();
+      const w = await world(1);
+      process.env.CONVEX_SITE_URL = publicSite;
+      process.env.CONVEX_CLOUD_URL = cloud;
+      await w.send();
+      assert.deepEqual(relay.deployments, [expected]);
+    }
+  } finally {
+    if (previous === undefined) delete process.env.CONVEX_CLOUD_URL;
+    else process.env.CONVEX_CLOUD_URL = previous;
+    if (site === undefined) delete process.env.CONVEX_SITE_URL;
+    else process.env.CONVEX_SITE_URL = site;
+  }
 });

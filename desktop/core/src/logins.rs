@@ -2,7 +2,9 @@
 // pickers: a port of RunnerLogins, Account, ModelChoice and Pool, and of what
 // ThreadSettings, ModelPicker and Pools work out from them. Lenient, as the
 // protocol's readers are: an unknown or missing field never fails.
-use crate::composer::{effort_title, model_title, CODEX_EFFORT_LEVELS, EFFORT_LEVELS};
+use crate::composer::{
+    effort_title, model_title, CODEX_EFFORT_LEVELS, EFFORT_LEVELS, PERSISTENT_EFFORT,
+};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -20,6 +22,8 @@ pub struct ModelChoice {
     pub description: Option<String>,
     #[serde(default, deserialize_with = "crate::wire::list")]
     pub effort_levels: Vec<String>,
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub supports_fast_mode: bool,
     #[serde(default, deserialize_with = "crate::wire::field")]
     pub default_effort: Option<String>,
 }
@@ -1173,6 +1177,28 @@ impl<'a> ChipSettings<'a> {
         self.resolve_picker_provider(column, picked)
     }
 
+    /// The category tab to keep when switching to `next_column` from a pool
+    /// whose active tab was `current_provider`:
+    /// - keeps `STARRED_PROVIDER` (every pool has a Starred tab);
+    /// - keeps any provider that also exists in `next_column`;
+    /// - otherwise returns `None` so `resolve_picker_provider_with_starred`
+    ///   falls back to `next_column`'s default tab.
+    pub fn provider_after_pool_switch(
+        &self,
+        next_column: &str,
+        current_provider: Option<&str>,
+    ) -> Option<String> {
+        let current = current_provider?;
+        if current == STARRED_PROVIDER {
+            return Some(STARRED_PROVIDER.to_owned());
+        }
+        let next_providers = self.picker_providers(next_column);
+        next_providers
+            .iter()
+            .any(|p| p == current)
+            .then(|| current.to_owned())
+    }
+
     /// Starred models available in `column`, preserving the order the user
     /// starred them in and skipping models whose provider isn't in `column`.
     pub fn starred_rows(&self, column: &str, starred: &[String]) -> Vec<StarredPickerRow> {
@@ -1320,6 +1346,22 @@ impl<'a> ChipSettings<'a> {
             &self.provider,
         )
     }
+
+    /// Persistent belongs to the Send menu, outside the ordinary effort bar.
+    pub fn effort_bar_levels(&self) -> Vec<String> {
+        let mut levels = self.effort_levels();
+        levels.retain(|l| l != PERSISTENT_EFFORT);
+        levels
+    }
+
+    /// The model lists Persistent mode (Codex's model/list says which do).
+    pub fn offers_persistent(&self) -> bool {
+        self.effort_levels().iter().any(|l| l == PERSISTENT_EFFORT)
+    }
+
+    pub fn persistent_on(&self) -> bool {
+        self.effective_effort().as_deref() == Some(PERSISTENT_EFFORT)
+    }
 }
 
 /// How a mode reads on the chip (PermissionMode.composerTitle).
@@ -1342,6 +1384,78 @@ pub fn permission_help(mode: &str) -> &'static str {
         "plan" => "Reads and plans, and changes nothing until you approve its plan",
         "unknown" => "Its runner doesn't say what access this thread has. Updating Threadbear there shows it",
         _ => "A mode from a newer runner that this app doesn't know. Update the app to see it. Anything made from this thread here asks before edits",
+    }
+}
+
+/// Tooltip for the permission chip while outside content holds the thread back.
+pub fn outside_permission_chip_help(outside: &crate::inbox::OutsideMark) -> &'static str {
+    let email = outside.source == "email";
+    let capped_from_full = outside.saved_mode.as_deref() == Some("full");
+    match (email, capped_from_full) {
+        (true, true) => {
+            "Held on Auto after an email. Pick Full access to lift now, or reply to return."
+        }
+        (true, false) => {
+            "Held after an email. Sends ask first until you reply or pick Full access."
+        }
+        (false, true) => {
+            "Held on Auto by outside content. Pick Full access to lift now, or reply to return."
+        }
+        (false, false) => {
+            "Held by outside content. Sends ask first until you reply or pick Full access."
+        }
+    }
+}
+
+/// Badge shown beside "Full access" in the permission menu while an outside
+/// hold is active.
+pub fn outside_full_badge(outside: &crate::inbox::OutsideMark) -> &'static str {
+    if outside.source == "email" {
+        "Lifts email hold"
+    } else {
+        "Lifts hold"
+    }
+}
+
+/// Subtitle under "Full access" in the permission menu while an outside hold
+/// is active.
+pub fn outside_full_help(outside: &crate::inbox::OutsideMark) -> &'static str {
+    let email = outside.source == "email";
+    let capped_from_full = outside.saved_mode.as_deref() == Some("full");
+    match (email, capped_from_full) {
+        (true, true) => "Held on Auto after an email. Click to lift now, or reply to return.",
+        (true, false) => "Held after an email. Click to lift the hold and switch to Full access.",
+        (false, true) => "Held on Auto by outside content. Click to lift now, or reply to return.",
+        (false, false) => {
+            "Held by outside content. Click to lift the hold and switch to Full access."
+        }
+    }
+}
+
+/// Confirmation prompt shown when lifting an outside hold while a turn is
+/// still running or waiting on a card. Waiting, Full access also allows
+/// what the cards ask that it wouldn't have asked (the runner's update).
+pub fn outside_lift_confirm_copy(
+    outside: &crate::inbox::OutsideMark,
+    waiting: bool,
+) -> (&'static str, &'static str) {
+    match (outside.source == "email", waiting) {
+        (true, false) => (
+            "Lift the email hold now?",
+            "An email started this turn, and its agent is still working. Switching to Full access lifts the hold for this turn too.",
+        ),
+        (true, true) => (
+            "Lift the email hold now?",
+            "An email started this turn, and its agent is waiting on you. Switching to Full access lifts the hold for this turn too, and allows what only the hold was asking.",
+        ),
+        (false, false) => (
+            "Lift the hold now?",
+            "Outside content started this turn, and its agent is still working. Switching to Full access lifts the hold for this turn too.",
+        ),
+        (false, true) => (
+            "Lift the hold now?",
+            "Outside content started this turn, and its agent is waiting on you. Switching to Full access lifts the hold for this turn too, and allows what only the hold was asking.",
+        ),
     }
 }
 
@@ -1571,6 +1685,59 @@ mod tests {
             cwd: "/x".into(),
             is_new: false,
         }
+    }
+
+    fn astra_logins() -> RunnerLogins {
+        RunnerLogins::from_hello(&json!({
+            "providers": [{ "id": "codex", "name": "Codex", "effort": "codex" }],
+            "accounts": [
+                { "id": "codex-main", "provider": "codex", "title": "Codex", "defaultModel": "gpt-6.3-astra", "models": [
+                    { "id": "gpt-6.3-astra", "title": "GPT-6.3-Astra", "effortLevels": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"], "defaultEffort": "medium" },
+                    { "id": "gpt-6.1-sol", "title": "GPT-6.1-Sol", "effortLevels": ["low", "medium", "high", "xhigh", "max", "ultra"], "defaultEffort": "low" }
+                ]}
+            ]
+        }))
+    }
+
+    fn astra_settings<'a>(
+        l: &'a RunnerLogins,
+        model: &str,
+        effort: Option<&str>,
+    ) -> ChipSettings<'a> {
+        ChipSettings {
+            account: "codex-main".into(),
+            provider: "codex".into(),
+            pool_id: None,
+            model: Some(model.into()),
+            effort: effort.map(str::to_owned),
+            ..settings(l)
+        }
+    }
+
+    #[test]
+    fn persistent_is_available_only_for_a_model_that_lists_it() {
+        let l = astra_logins();
+        let off = astra_settings(&l, "gpt-6.3-astra", None);
+        assert!(off.offers_persistent());
+        assert!(!off.persistent_on());
+        assert_eq!(
+            off.effort_bar_levels(),
+            vec!["low", "medium", "high", "xhigh", "max", "ultra"]
+        );
+        let on = astra_settings(&l, "gpt-6.3-astra", Some("persistent"));
+        assert!(on.persistent_on());
+        assert_eq!(on.model_chip_title(), "GPT-6.3-Astra · Persistent");
+        // The CLI's last level showing through still reads as on.
+        let ran = ChipSettings {
+            effort_in_use: Some("persistent".into()),
+            ..astra_settings(&l, "gpt-6.3-astra", None)
+        };
+        assert!(ran.persistent_on());
+        let sol = astra_settings(&l, "gpt-6.1-sol", None);
+        assert!(!sol.offers_persistent());
+        // A Codex model whose list isn't known never gets it.
+        let unknown = astra_settings(&l, "gpt-9", None);
+        assert!(!unknown.offers_persistent());
     }
 
     #[test]
@@ -2128,6 +2295,43 @@ mod tests {
             s.resolve_picker_provider_with_starred("mixed", Some(STARRED_PROVIDER), &[])
                 .as_deref(),
             Some(STARRED_PROVIDER)
+        );
+    }
+
+    #[test]
+    fn switching_pools_keeps_the_active_category_when_available() {
+        let l = logins();
+        let starred = vec!["opencode:google/gemini-4-neon".into(), "claude:opus".into()];
+        let mut s = settings(&l);
+        s.pool_id = Some("mixed".into());
+        s.model = Some("opus".into());
+
+        // Picker opened on Starred (provider was None before any tab click):
+        // switching from mixed -> claude stays on Starred.
+        let initial = s.resolve_picker_provider_with_starred("mixed", None, &starred);
+        assert_eq!(initial.as_deref(), Some(STARRED_PROVIDER));
+        let carried = s.provider_after_pool_switch("claude", initial.as_deref());
+        assert_eq!(carried.as_deref(), Some(STARRED_PROVIDER));
+        assert_eq!(
+            s.resolve_picker_provider_with_starred("claude", carried.as_deref(), &starred)
+                .as_deref(),
+            Some(STARRED_PROVIDER)
+        );
+
+        // Staying on a provider that exists in the target pool keeps it.
+        assert_eq!(
+            s.provider_after_pool_switch("claude", Some("claude"))
+                .as_deref(),
+            Some("claude")
+        );
+
+        // Switching to a pool without that provider drops it so resolution falls back.
+        let missing = s.provider_after_pool_switch("claude", Some("codex"));
+        assert_eq!(missing, None);
+        assert_eq!(
+            s.resolve_picker_provider_with_starred("claude", missing.as_deref(), &starred)
+                .as_deref(),
+            Some("claude")
         );
     }
 

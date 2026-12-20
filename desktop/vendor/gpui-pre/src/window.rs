@@ -1221,6 +1221,8 @@ pub struct Window {
     pub(crate) handle: AnyWindowHandle,
     pub(crate) invalidator: WindowInvalidator,
     pub(crate) removed: bool,
+    /// How many times this window has been drawn (`Window::draws`).
+    draws: u64,
     pub(crate) platform_window: Box<dyn PlatformWindow>,
     pub(crate) display_id: Option<DisplayId>,
     pub(crate) display_observers: SingleSubscriberSet<AnyObserver>,
@@ -2363,6 +2365,7 @@ impl Window {
             handle,
             invalidator,
             removed: false,
+            draws: 0,
             platform_window,
             display_id,
             display_observers: SingleSubscriberSet::new(),
@@ -3658,10 +3661,18 @@ impl Window {
         self.capslock
     }
 
+    /// How many frames this window has drawn, counting the one being drawn:
+    /// a cache kept for elements drawn lately can tell from it which entries
+    /// no frame has used for a while (Threadbear's retained text layouts).
+    pub fn draws(&self) -> u64 {
+        self.draws
+    }
+
     /// Produces a new frame and assigns it to `rendered_frame`. To actually show
     /// the contents of the new [`Scene`], use [`Self::present`].
     #[profiling::function]
     pub fn draw(&mut self, cx: &mut App) -> ArenaClearNeeded {
+        self.draws += 1;
         // Drain every draw in profiler builds so a previous frame's
         // first-invalidation timestamp can't be attributed to this one.
         #[cfg(feature = "profiler")]
@@ -4464,8 +4475,10 @@ impl Window {
     pub fn transact<T, U>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, U>) -> Result<T, U> {
         self.invalidator.debug_assert_prepaint();
         let index = self.prepaint_index();
+        let a11y_index = self.a11y.prepaint_index();
         let result = f(self);
         if result.is_err() {
+            self.a11y.truncate(a11y_index);
             self.next_frame.hitboxes.truncate(index.hitboxes_index);
             self.next_frame
                 .tooltip_requests
@@ -7293,6 +7306,12 @@ impl Window {
     /// See the [accessibility guide](crate::_accessibility) for an overview.
     pub fn is_a11y_active(&self) -> bool {
         self.a11y.is_active()
+    }
+
+    /// Enable accessibility tree construction from the next test frame.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn activate_a11y_for_test(&mut self) {
+        self.a11y.activate_for_test();
     }
 
     /// Debug representation of the last frame's accessibility information.

@@ -53,6 +53,10 @@ export class FakeSession implements AgentSession {
   async setPermissionMode(mode: PermissionMode): Promise<void> {
     this.modes.push(mode);
   }
+  outsides: boolean[] = []; // setOutside calls (runner/outside.ts)
+  setOutside(on: boolean): void {
+    this.outsides.push(on);
+  }
   // Only on an adapter that moves folders (FakeAdapter sets it up).
   setCwd?: (cwd: string) => Promise<void>;
   // Set by a test of a message end_turn's call was written without.
@@ -110,7 +114,7 @@ export class FakeAdapter implements AgentAdapter {
   sessions: FakeSession[] = [];
   slowExit = false;
   // Set by a test that wants the runner's model probe to find something.
-  models?: (account: Account, signal?: AbortSignal) => Promise<ModelChoice[]>;
+  models?: AgentAdapter['models'];
   // Set by a test of the composer's command picker.
   commands?: (account: Account, cwd: string, untrusted?: Record<string, unknown>) => Promise<import('../../src/slash-commands.ts').SlashCommand[]>;
   archived: { accountId: string; nativeSessionId: string }[] = [];

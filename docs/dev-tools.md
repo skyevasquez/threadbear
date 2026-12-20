@@ -318,14 +318,55 @@ rest, and `tb <command> --help` explains one.
 - What `./check.sh` runs: `--quick` is the runner's typecheck and unit tests
   (about a minute), and the GPUI port's core and client tests and a `cargo
   check` of the GPUI app when `desktop/` changed; the full run adds a
-  `cargo check` of the whole workspace. It lints the code files a landing changed (everything
+  `cargo check` of the whole workspace. Either way, when `ios/` changed it
+  runs the iPhone kit's `swift test`, and when something the iPhone app
+  compiles changed (its targets' folders, the project, the local packages)
+  it builds the app for the simulator with `xcodebuild` ("iphone app
+  build": arm64 only, unsigned, no simulator booted, its derived data kept
+  in `~/.cache/threadbear-check/build/iphone-app` on a check host),
+  skipping with a note on a host with no Xcode or no iOS Simulator SDK. It lints the code files a landing changed (everything
   when the lint setup or packages change) with mikecann-lint
   (`eslint.config.mjs`): fix the cause the message names; old problems are
   exempt in `eslint-suppressions.json`, and a disable comment needs a reason
   after `--`. GitHub runs the same lint, all of it, on pull requests and
-  main (`.github/workflows/lint.yml`). It skips the deploy tests unless something they
+  main (`.github/workflows/lint.yml`). `eslint-suppressions.json` is ESLint's
+  to write, never edited by hand: `npx eslint <file> --suppress-rule <rule>`
+  records the problems a file has, `npx eslint <file> --prune-suppressions`
+  takes out the fixed ones. The "lint suppressions" step
+  (`scripts/check-suppressions.mjs`, when that file changed, and in the
+  workflow) holds a change to it: a count it raised from main's, or an entry
+  it added, must be exactly the number of problems ESLint finds for that rule
+  in that file, and the file must be the JSON ESLint writes. A count bumped
+  by hand past the real number is slack that lets the next problems in, and
+  the lint itself passes it. Counts left as they were or lowered aren't
+  looked at (one left too high after a fix is tolerated), and with nothing
+  raised no lint runs; otherwise ESLint runs over just the files whose counts
+  rose. Its failure names the file, the rule, the count written and the real
+  one, and the command that sets it right. "Main's" is the main branch's
+  copy where this checkout left it (never a tag called main), and a run that
+  can't get that copy fails rather than passes: no main branch here, a base
+  that didn't reach the check host (a file of that name the branch commits
+  is never used), or on GitHub the commit before a push that couldn't be
+  fetched. A branch can meet it with no hand
+  edit in one case: main fixed problems in a file without pruning while the
+  branch recorded new ones of the same rule there, so the rebased count is
+  above the code's; `npx eslint <file> --prune-suppressions` settles it. Its "unused exports" step
+  (`scripts/unused-exports.mjs`, whenever code changed, and in that workflow)
+  fails on an export nothing imports any more, in runner/src, runner/evals,
+  relay/, convex/, web/src or features/: delete it, or drop `export` if its
+  own file still uses it. It reads every code file each time (a second or
+  two), as the export that lost its last importer is in a file the landing
+  didn't touch. One only tests import passes, as do Convex functions and the
+  few that stay exported on purpose (`scripts/unused-exports-allow.txt`, each
+  with its reason); one that must stay is added with `node scripts/unused-exports.mjs --update` and
+  its reason after a `#` on its line. `--list` shows everything it found. It skips the deploy tests unless something they
   cover changed from main (`--all` runs them anyway). Nothing in it touches
-  the live runner. In `--quick` (tb land's check) the runner's unit tests
+  the live runner. In `--quick` (tb land's check), if any checks through
+  desktop formatting fail, the run reports them before starting runner
+  tests or compiling apps. In a split check each host makes this decision
+  independently, so a Mac build already running can still finish. Full
+  checks, `--all`, `--fresh` and `--only` still work through all their steps.
+  In `--quick` the runner's unit tests
   stop at the first test file that fails, rather than finishing the rest,
   and run that file again alone: if it fails again the step fails there,
   with the files after it not run; if it passes (a test that only fails
@@ -372,6 +413,13 @@ rest, and `tb <command> --help` explains one.
   that a host's system lacks (ImageMagick on a Linux box, installed without
   sudo) goes in `~/.cache/threadbear-check/bin` there: a run's PATH has it
   after the system's own folders.
+- The short ssh setup commands in `desktop/scripts/remote.sh` each have a
+  minute. A timeout returns 255 so an installed app can try another host
+  or retry later. If the first folder setup stalls, the automatic app
+  updater first tries `~/.cache/threadbear-check/gpui-update` on that
+  same trusted Mac. A new cache needs 20 GiB free. This keeps the app building
+  if the main cache volume is waiting on a permission prompt. A transfer
+  times out after three minutes without data. The host queue and the build have their usual time to finish.
 - Tinker Desk's GPUI build folder (`~/.cache/threadbear-check/gpui`) is a
   volume on its external SSD mounted there, not a link (remote.sh refuses
   links on that path). A `--desk` run that sits with no output may be waiting
@@ -410,9 +458,96 @@ Keep the unit suite fast and cache-friendly (`scripts/check-cache.mjs`):
   `runner/test/helpers/tmp.ts` (not `fakes.ts`) and pure-git helpers from
   `runner/test/helpers/worktrees-git.ts` (not `worktrees-harness.ts`) whenever a test
   doesn't need `Runner`, so unrelated `runner.ts` edits keep hitting the pass cache.
+- **Property tests for bug families:** `runner/test/helpers/prop.ts` is a small
+  seeded kit (generators that shrink, `check()` printing `PROP_REPLAY=seed:size`),
+  used by the `*-property.test.ts` files in `runner/test/unit/` and `web/src/`. Not
+  fast-check: worktrees share the main checkout's `node_modules`. Defaults stay
+  under a few seconds; `PROP_RUNS=5000` (and another `PROP_SEED`) for a deep pass.
+  A counterexample it finds gets a fixed regression test in the area's own file.
 - **Keep `git` reads scoped when checking specific paths:** pass explicit literal
   pathspecs after `--` (and `-e <pattern>` for dynamic `git grep` patterns) so
   `check-cache.mjs` hashes only those paths instead of the entire checkout.
+
+#### Mutation testing
+
+`runner/scripts/mutate.ts` answers "would the tests catch a planted bug?" (Mike
+asked on 8 Dec 2026). It plants one small bug (a mutant) in a module of
+`runner/src`, runs the test files that reach that module, puts the module back
+and goes on to the next. A mutant some test fails on is killed; one every test
+passes with has survived, so a real bug of that shape would have gone unnoticed.
+The mutants: a comparison or arithmetic operator swapped, `&&` for `||`, an `if`
+or ternary condition negated, `true` for `false`, a guarded `return`, `continue`
+or `throw` taken out, a small number moved by one, and a string that decides
+something emptied. Types, imports, and what's said to a log or put in an error
+are left alone, and so are regular expressions: a module that is all pattern
+(`terminal-text.ts`) has no mutants, and says nothing about its tests. It only
+ever edits a scratch copy of the checkout. Its own tests
+are `runner/test/unit/mutate.test.ts`.
+
+- **On one file:** from `runner/`, `node scripts/mutate.ts --list src/secure-url.ts`
+  prints the module's mutants and the tests that would run, and runs nothing.
+  `taskpolicy -b node scripts/mutate.ts src/secure-url.ts --cap 5` runs five of
+  them, which is as much as belongs on Mike's Mac. A whole module, as it is on
+  main, runs on Tinker Desk from the evening job's own copy, with results in a
+  folder of your own:
+  `ssh tinker-desk 'cd ~/.cache/threadbear-check/mutation/src && ~/.local/bin/heavy scripts/nightly-mutation.sh try /Volumes/TinkerSSD/agent-work/<name> src/cron.ts --cap 0'`.
+  For a module as your branch has it, copy the checkout there first, as for any
+  heavy job. The top of `mutate.ts` lists the options.
+- **Which tests run:** every test file that reaches the module through imports
+  that run, read from the syntax, nearest first (a test that imports the module
+  itself, then one that imports something that does), then quickest. Not the
+  test file of the same name: most tests here live in shared area files. Most
+  modules are reached by over a hundred test files through `runner.ts`, so only
+  the nearest are run, until their own times add up to `--budget` (60 s), and never one slower than
+  `--slowest` (30 s). The tests that import the module themselves get five
+  times the budget and may be three times as slow: they are often its slowest,
+  and the ones that matter. The line
+  for each module says how many that was ("34 of 234 test files"), and names
+  any of its own tests that were still too slow to run. A test's time is the
+  smaller of `check.sh`'s and the one a run here last measured, and a module is
+  run again when a test left out as too slow no longer is: one slow
+  measurement on a busy night would otherwise leave a test out for good, as
+  nothing would run it again. A module only a started process
+  reaches (`bin/tb`, a script run by name) reads as reached by fewer tests than
+  it is.
+- **Reading a survivor:** `survived  src/secure-url.ts:48:32  early-exit  throw
+  new Error(…) -> ;` says that with that `throw` taken out, every test that ran
+  still passed. Open the line and ask what a user would see if the code really
+  said that. One of three things is true. (1) Something would go wrong: it's a
+  gap, so write the test that fails with the mutant in (make the edit by hand,
+  see the test fail, put it back), in the module's own area file. (2) Nothing
+  could: the mutant means the same as the original (the next line throws
+  anyway, the two ends never meet), so mark it and it isn't planted again. (3)
+  A test further away would have caught it: before writing anything, try that
+  line alone against more of the tests, `--line 48 --budget 240` (with
+  `--results` a folder of its own, or through the `try` above).
+- **The skip comment:** `// mutate: skip <why>` at the end of a line leaves out
+  that line's mutants; on a line of its own, the statement under it.
+  `// mutate: skip(comparison, number) <why>` leaves out only those kinds (the
+  kinds are the first word of each `--list` line). The reason is required, and
+  a skip without one is reported and ignored: a skip nobody can check is a hole
+  in the net.
+- **The score** is killed out of killed plus survived. Read the survivors, not
+  the score: a kill can be a test that fails on a busy machine, a survivor
+  never is. A mutant that only made a test hang is counted beside the score
+  (timed out), as are the mutants of a module no test reaches, and of one whose
+  tests fail with nothing changed ("could not be tested").
+- **Each evening on Tinker Desk** (Mike's setup only): `scripts/nightly-mutation.sh`
+  runs it from 20:30 to 22:30, the priority modules first (the list at the top
+  of the order in `mutate.ts`: path, URL, quoting and parsing code, gates and
+  trust, cron and schedule maths, state machines), then the rest of
+  `runner/src` by name. A module is only redone when it, the tests run for it,
+  or the test files nearest to it change, so each evening carries on where the
+  last stopped. Everything is in `~/.cache/threadbear-check/mutation` there:
+  `src/` (its copy of main), `state.json` (every module's results),
+  `nights/<date>/mutation.json` (what ran, the score, the new survivors) and
+  `night.log`, kept two weeks.
+  `ssh tinker-desk '~/.cache/threadbear-check/mutation/src/scripts/nightly-mutation.sh --report'`
+  prints the latest night in a few lines: the score, the weakest modules and
+  the new survivors. Survivors are gaps in the tests, not bugs, so they don't go
+  to the morning bug-hunt job: they wait to be read. The top of the script says
+  why 20:30, and why it's started by launchd directly rather than through Desk
+  Runner.
 
 ### 5. Docs
 
@@ -639,7 +774,11 @@ rollback covers a release that doesn't come up.
   `update.json` when a rerun is all it takes), watches `tb status` until
   main goes through and archives itself, so Mike only sees it when it needs
   him. One at a time: a failure at a newer commit goes to the open thread.
-  A failed backend deploy does the same. Only when no thread can be started
+  A failed backend deploy does the same. The read that checks each backfill
+  (`migrations:done`) gets one minute. If it times out or gives no usable
+  answer the deploy stops before changing the schema and releases the lock.
+  The updater retries on its next two checks before reporting the failure.
+  Only when no thread can be started
   (a release that doesn't record its checkout) is it a `runner.notice`
   warning instead. Either way `tb status` shows it. The failure is
   kept in `<home>/runner/update.json`, and not tried again until
@@ -720,9 +859,13 @@ rollback covers a release that doesn't come up.
 
 ## Cross-platform UI stories
 
-`shared/stories/catalog.json` lists core Threadbear UI states across platforms
-(Mac GPUI, iPhone SwiftUI, and planned slots for Android and Web). Run
-`node scripts/stories/capture.mjs` to capture real dark and light screenshots
-into git-ignored `.stories/`, and `node scripts/stories/serve.mjs` to browse
-them side by side with zoom and baseline diffs. Everything is opt-in and stays
-out of `./check.sh` and CI (`shared/stories/README.md`).
+`shared/stories/catalog.json` lists core Threadbear UI states across all four
+platforms (Mac GPUI, iPhone SwiftUI, Android Compose, and Web React). Run
+`node scripts/stories/capture.mjs --status` (works from worktrees too, falling
+back to the main checkout's cache) to see which platforms are fresh or stale,
+`node scripts/stories/capture.mjs --stale-only --bundle` to refresh only out-of-date
+platforms into git-ignored `.stories/`, and `node scripts/stories/serve.mjs` to
+browse them side by side with freshness badges, zoom, and baseline diffs.
+`scripts/stories/nightly.sh --check` provides an optional silent schedule check
+for nightly stale-only refreshes. Everything is opt-in and stays out of
+`./check.sh` and CI (`shared/stories/README.md`).

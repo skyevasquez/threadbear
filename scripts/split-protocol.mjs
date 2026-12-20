@@ -46,8 +46,9 @@ export const FILES = [
   {
     file: 'settings',
     title: 'Agents, settings and pools',
-    sections: ['ACP agents', 'Settings and models', 'Standing instructions', 'Shared memory', 'Explain', 'Hibernate in words', 'Usage history', 'Pools'],
+    sections: ['ACP agents', 'Settings and models', 'Standing instructions', 'Shared memory', 'Explain', 'Usage history', 'Pools'],
   },
+  { file: 'hibernation', title: 'Hibernating', sections: ['Hibernate in words', 'Or if inbox empties'] },
   {
     file: 'threads',
     title: 'Threads and turns',
@@ -74,7 +75,6 @@ export const FILES = [
   { file: 'trust', title: "Trusting a repo's patches and a folder's hooks", sections: ["Trusting a repo's patches", "Trusting a folder's Claude Code hooks"] },
   { file: 'panels', title: 'Highlights, panels and connectors', sections: ['Highlights', 'Worktrees', 'Showing panels', 'The Browser panel', 'Pull requests', 'Connectors'] },
   { file: 'projects', title: 'Projects and schedules', sections: ['Projects', 'Tasks', 'Notion task boards', 'Schedules', 'Recipes'] },
-  { file: 'coordinators', title: 'Project coordinators', sections: ['Project coordinators'] },
   { file: 'runners', title: "Other runners' threads and sharing", sections: ["Other runners' threads", "Other runners' threads through the backend", 'Asking another runner', 'Sharing'] },
   { file: 'moves', title: 'Moving threads, sync and devices', sections: ['Moving a thread to another runner', 'Sync', 'Devices'] },
   { file: 'keys', title: 'Runner keys and virtual runners', sections: ['Runner keys', 'Virtual runners'] },

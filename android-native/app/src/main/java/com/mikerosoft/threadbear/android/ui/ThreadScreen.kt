@@ -76,9 +76,11 @@ import com.mikerosoft.threadbear.android.knownThread
 import com.mikerosoft.threadbear.kit.ApprovalOption
 import com.mikerosoft.threadbear.kit.BackendApi
 import com.mikerosoft.threadbear.kit.CardMentions
+import com.mikerosoft.threadbear.kit.FoldedMessage
 import com.mikerosoft.threadbear.kit.Hibernate
 import com.mikerosoft.threadbear.kit.LabReviewText
 import com.mikerosoft.threadbear.kit.MessageImage
+import com.mikerosoft.threadbear.kit.NoteButton
 import com.mikerosoft.threadbear.kit.PendingApproval
 import com.mikerosoft.threadbear.kit.PhoneMessage
 import com.mikerosoft.threadbear.kit.PhoneSection
@@ -450,6 +452,7 @@ private fun Transcript(
     val loadMore = { if (paged) vm.loadChunk() else vm.loadEarlier(threadMessages.firstOrNull()?.seq) }
     val offline = remember(runners, thread.runnerId, now) { WaitingSends.offlineRunner(thread.runnerId, runners, now) }
     val macAsleep = runners.isNotEmpty() && runners.none { it.isOnline(now) }
+    val opening = remember(messages, canLoadMore) { FoldedMessage.opening(messages, canLoadMore) }
     val shown = remember(waiting, messages) { WaitingSends.shown(waiting, messages) }
     val listed = shown.map { it.commandId }.toSet()
     val pendingLocals = locals.filter { it.commandId == null || it.commandId !in listed }
@@ -503,10 +506,25 @@ private fun Transcript(
         if (state.firstVisibleItemIndex <= 2) state.animateScrollToItem(0)
     }
 
+    // A note's Wake now or Should've shown me goes from the thread as shown
+    // here, so a tap takes its button away at once (and back if refused).
+    val changing by model.commands.entries.collectAsStateWithLifecycle()
+    val asShown = model.shown(thread, changing)
+    val lastSleep = remember(messages) { NoteButton.lastSleepNote(messages) }
+    val api = model.apiVersion
+    val noteActions = remember(asShown, lastSleep, api) {
+        NoteActions(
+            buttons = { m, view -> NoteButton.of(view, m.seq, asShown, lastSleep, api, java.time.Instant.now()) },
+            press = { model.change(asShown.threadId, it.change) },
+        )
+    }
+
     CompositionLocalProvider(
         LocalThreadLink provides ::follow,
         LocalThreadPictures provides pictures,
         LocalOpenPlan provides { planShown = it },
+        LocalOpeningMessage provides opening,
+        LocalNoteActions provides noteActions,
     ) {
         PageSwipes(back = leave) {
             LazyColumn(
@@ -518,7 +536,7 @@ private fun Transcript(
             ) {
                 items(rows, key = { it.key }) { row ->
                     when (row) {
-                        Row_.Card -> StatusCard(vm, thread, messages, pendingLocals.isEmpty() && shown.isEmpty(), leave)
+                        Row_.Card -> StatusCard(vm, thread, messages, pendingLocals.isEmpty() && shown.isEmpty(), h != null, leave)
                         is Row_.Local -> WaitingMessageView(row.send.text, null, offline, says = true, cancelling = false, cancel = null)
                         is Row_.Waiting -> WaitingMessageView(
                             WaitingSends.mirrored(row.send), row.send, offline, says = row.says,
@@ -568,7 +586,7 @@ private fun Transcript(
 
 /** Below the newest message: what the thread is doing, or the card waiting on Mike. */
 @Composable
-private fun StatusCard(vm: ThreadViewModel, thread: PhoneThread, messages: List<PhoneMessage>, nothingOnItsWay: Boolean, leave: () -> Unit) {
+private fun StatusCard(vm: ThreadViewModel, thread: PhoneThread, messages: List<PhoneMessage>, nothingOnItsWay: Boolean, live: Boolean, leave: () -> Unit) {
     val model = LocalModel.current
     val signals = LocalSignals.current
     val colors = MaterialTheme.colorScheme
@@ -624,7 +642,7 @@ private fun StatusCard(vm: ThreadViewModel, thread: PhoneThread, messages: List<
             }
         }
         // Its own id per status, so the seconds start again when a stopped one runs.
-        thread.isBusy || (thread.jobGoing && !showsAsks) -> androidx.compose.runtime.key(thread.status == ThreadStatus.RUNNING) { WorkingLine(thread.working) }
+        thread.isBusy || (thread.jobGoing && !showsAsks) -> androidx.compose.runtime.key(thread.status == ThreadStatus.RUNNING) { WorkingLine(thread.working, if (thread.isBusy && live) Turns.liveStart(messages) else null) }
         // A finished turn's card shows while its sub-agents still work, with
         // their line above it (the working line alone hid it, ThreadView.swift).
         showsAsks -> Column {

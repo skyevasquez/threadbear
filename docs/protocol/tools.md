@@ -23,10 +23,12 @@ on, also `remember` (saves a topic to the memory vault: `scope` `repo`,
 `propose_rule` (`scope` `global` or `project`, `project`, `topic`, an
 existing topic's name or a new lowercase one, for a global rule topic once
 a `RULES.md` is approved,
-`rule`, one line: only ever a proposal the user approves, which appends just that line; its answer says when he gets
-an Add or Skip card for it under the reply, which the runner adds, so the
+`rule`, one line, and `replaces`, the old lines it goes in place of, each by its exact text or a part only
+it has, refused if that names no line or several (with no `rule`, those lines are only taken out): only ever a proposal the user approves, which
+appends just that line, or puts it in place of the lines it replaces; its answer says when he gets
+an Add, Replace or Remove card (with Skip) for it under the reply, which the runner adds, so the
 agent doesn't ask about it itself: needs-you.md, "Rule asks"; one already in
-the rules isn't proposed again), neither for coordinators or their helpers
+the rules isn't proposed again)
 (runner/src/experiments/memoryVault.md has who reaches live memory and who
 only `memory-offers/`).
 `list_accounts` shows each account's provider, note and room left, then
@@ -39,7 +41,10 @@ the requests above, so once a restart has begun `create_thread` and
 to another thread (or as a new thread's first message) start with a line
 saying which thread sent them, `[Sent by the agent in the thread "<title>"
 (<id8>)]` (on one line); the app draws such a message as a card from that
-thread rather than as Mike's. The `then` a thread's agent gives
+thread rather than as Mike's, folded to its first sentence until opened.
+`send_message` takes an optional `subject`, which the runner puts first,
+bold on a line of its own (asterisks taken out, one line, at most 120
+characters), so the folded line shows it. The `then` a thread's agent gives
 `move_thread` starts with `[Sent by the agent before moving to <folder>]`
 instead, and the app draws it as a card from the thread's own agent. The
 runner doesn't take either kind for Mike's: they leave reviews open and
@@ -158,26 +163,110 @@ runner on Windows, gives its own `bin/`. Like every variable here, the
 value is from when the CLI started: `THREADBEAR_RUNNER_VERSION` is the
 version of the runner that started it, which may since have updated.
 
+**Work another open thread has.** `end_turn` adds one more once-a-turn
+refusal (the others are in needs-you.md), naming the other threads by id only
+(`thread:<id>`; their titles and cards are other agents' words). A thread
+another thread, a schedule or a tool started (`startedBy`) that sent a message
+this turn to an open thread other than the thread that started it (a
+schedule's run counts the thread that booked it as an owner too), and isn't
+archiving, snoozing or waiting on threads, is refused with `Not ended: this turn
+you passed work to another thread that is still open` (`handoffNudge`):
+anything left for Mike goes to that thread, and this one ends archived.
+Otherwise a turn with a message from Mike linking a whole thread id
+(`thread:<uuid>`, not another agent's message) still waiting on him (card
+`needs: "you"`, not archived), that it didn't message this turn, is refused with
+`Not ended: the user pointed you this turn at another thread that is still
+waiting on them` (`settledElsewhereNudge`): if its work settles that one, it
+tells it so. Otherwise a turn ending with needs `"nothing"`, not put
+away, with a message from another thread in it (send_message's
+`[Sent by the agent in the thread ...]` line; not a report from a thread it
+started, here or on another Mac, nor the brief it was started with; with
+nothing else putting it away) is refused with `Not ended: another thread messaged you this turn`
+(`settledHereNudge`): if that message says its work is done or handled there,
+it ends with `archive: true` (end_turn's `archive` says so too). Only one of the
+three comes a turn. In such a turn without a message from Mike, `archive: true`
+over a reply to his own message he hasn't read (Quiet inbox's
+`unseenAnswerWhy`) is refused every time (`KEEPS_ANSWER`), and the runner keeps
+the thread in the inbox if one gets through, with the note `Kept in the inbox,
+not archived: ...` (`Runner.threadMessages`, `hidesUnseenAnswer`). Sub-agents' calls are left alone. `schedule_message` likewise
+refuses, once a turn, a one-off (`when`) `new_thread` schedule that isn't
+starred or for another runner (`scheduleHereNudge`), as a check on the
+thread's own work belongs in that thread. Since 5 Dec 2026: on 3 and 4 Dec Mike
+opened such threads four times to say another thread had it.
+
 ## Agent plugins
 
-Experimental support for local [agent-plugins.org](https://agent-plugins.org/)
-v1.0.0 folders (`runner/src/agent-plugins.ts`, `agentPlugins` experiment). Off
-by default; turn on `experiments.agentPlugins` in `runner.json` (or Settings >
-General > Experiments) to show Settings > Plugins.
+Support for local [agent-plugins.org](https://agent-plugins.org/) v1.0.0
+folders (`runner/src/agent-plugins.ts`), managed in Settings > Plugins. It was
+the `agentPlugins` experiment until 5 Dec 2026.
 
-- **`plugins.list`** `{}` -> `{ enabled: boolean, plugins: PluginView[] }`.
+- **`plugins.list`** `{}` -> `{ enabled: boolean, plugins: PluginView[] }`
+  (`enabled` is always `true` now, kept for tolerance).
   Each entry carries `id`, `dir`, `name`, optional `version` and
   `description`, `enabled`, `valid`, `trustState` (`"not-needed"`,
-  `"untrusted"`, `"changed"`, `"trusted"`), `mcpCommands`, `skills`,
+  `"untrusted"`, `"changed"`, `"trusted"`), optional `digest` (what trusting
+  it now would bind), `mcpCommands` (each with what really starts, as
+  `(runs <program> <args>)`), `skills`,
   `mcpServers`, `ignoredExtensions`, `warnings` and `errors`.
 - **`plugins.add`** `{ dir }` -> `{ plugin, list }`. Validates `plugin.json`,
-  `skills/` and `mcp.json` under v1.0.0. Skills-only plugins start enabled;
-  plugins declaring MCP servers start disabled until trusted.
-- **`plugins.trust`** `{ id, enable? }` -> `PluginsListResponse`. Records a
-  SHA-256 digest over `mcp.json` and referenced local plugin files, and turns
-  the plugin on unless `enable` is `false`. Editing `mcp.json` or a bundled
-  script moves `trustState` to `"changed"` and stops MCP injection until
-  trusted again.
+  `skills/` and `mcp.json` under v1.0.0. A plugin with skills or MCP
+  servers starts disabled until trusted (skills-only ones too since Daybreak
+  249: a skill is instructions agents follow); one with neither starts
+  enabled, with nothing to trust.
+- **`plugins.trust`** `{ id, enable?, digest? }` -> `PluginsListResponse`.
+  With `digest` (the `digest` the app showed), refuses if the folder changed
+  since, so nothing is trusted unseen (Settings > Plugins sends it). Records a
+  SHA-256 digest over every file in the plugin folder (path, kind, exec bit,
+  size, contents, and each link's target, which must stay inside it; `.git`
+  and `.DS_Store` left out) plus each program outside it a server starts: a
+  bare command where PATH finds it, and a script's `#!` interpreter (an
+  `#!/usr/bin/env NAME` looked up on PATH by Threadbear), each by path and
+  where its links lead, and unless only root can change it (root owns it and
+  its folder, neither writable by others: `/bin/sh`, `/usr/bin/python3`), by
+  its bytes too (`programIdentity`), so a Homebrew or nvm upgrade of node
+  asks for trust again, and what the card shows of it (name, skills,
+  servers and commands as parsed), so a file swapped between the card's
+  read and the hash can't be trusted from that card. Plugins trusted before
+  that (12 Dec 2026) come out `"changed"`. A program that can be run but not read, or whose
+  real name is a package runner, isn't started. It
+  copies the folder into a read-only snapshot under
+  `<home>/agent-plugins-snapshots/<digest>/` and turns the plugin on unless
+  `enable` is `false`. Its skills are linked into the harnesses' skill
+  folders from that snapshot, never the plugin folder (Daybreak 249), and
+  MCP servers start only from it
+  (`PLUGIN_ROOT` is the snapshot, read-only; `PYTHONDONTWRITEBYTECODE=1`,
+  `PYTHONNOUSERSITE=1` and an empty `NODE_PATH` unless `mcp.json` sets them),
+  and Threadbear starts a script's interpreter itself by absolute path, so
+  nothing is looked up on PATH as a server starts. Each session's start
+  checks the folder, the programs and the snapshot again (before the harness
+  process starts): any change moves
+  `trustState` to `"changed"`, unlinks the plugin's skills and stops MCP
+  injection until trusted again (Daybreak 246, 249). Refused, so the plugin can't be trusted to run servers: a
+  folder over 10,000 entries or 100 MB, a link out of it (a Python venv made
+  without `--copies`), a special file; such a plugin offers no skills either. Skipped servers: a command or `#!`
+  interpreter that is a package runner fetching code as it starts (`npx`,
+  `pnpm`, `bunx`, `uvx`, `pip`, `docker` and the like, pinned or not: a pin
+  doesn't fix its dependencies) or a wrapper that looks a program up again
+  (`env`, `nice`, `timeout` and the like), a `#!` line with quotes or a
+  relative name, an argument (or a `#!` line's) or a code-path `env` var
+  (`PATH`, `NODE_OPTIONS`, `PYTHONPATH`, `LD_*`, `DYLD_*` and the like, each
+  part of it, no URLs) naming a path outside the folder and `PLUGIN_DATA`,
+  read as written (`namesOutside`: only a plain relative path without `..`,
+  a `${PLUGIN_ROOT}` or `${PLUGIN_DATA}` path or a non-`file` URL may carry a
+  `/`; so not `node /elsewhere/x.js`, `NODE_OPTIONS=--require /x`, `~/x` or a
+  drive letter; other env values are data and aren't checked), a program named by its full path inside the plugin folder
+  (a venv script's `#!/…/plugin/.venv/bin/python3`, which would run from the
+  folder, not the snapshot: start `./.venv/bin/python3` instead), a command
+  in `.git`, and bare commands not on PATH (on
+  Windows only an `.exe` or `.com`). What a trusted program itself loads or
+  runs from outside the folder by itself (Node's global or parent
+  `node_modules`, Python's site-packages, a program a trusted script runs by
+  name, inline code such as `node -e`, what it writes to `PLUGIN_DATA`)
+  isn't bound, nor is a root-only program rewritten by root, nor a program
+  outside the folder swapped in the moment between the check at a session's
+  start and the harness starting it: bundle dependencies in the folder. The package-runner and wrapper lists are
+  lists, not a sandbox. On Windows a folder link in a plugin needs Developer
+  Mode to be copied.
 - **`plugins.setEnabled`** `{ id, enabled }` -> `PluginsListResponse`. Refuses
   enabling an invalid, untrusted or changed plugin.
 - **`plugins.remove`** `{ id }` -> `PluginsListResponse`. Unlinks managed
@@ -189,7 +278,7 @@ General > Experiments) to show Settings > Plugins.
 - **Access:** `plugins.list` is readable by thread callers (`rpc-gate.ts`).
   All mutating `plugins.*` methods are refused to thread callers (even on Full
   access) so only the user in Settings > Plugins can add, trust or toggle
-  plugins. Read-only project coordinators never receive plugin MCP servers.
+  plugins.
 
 Restricted schedule updates include an expected authority snapshot (revision,
 thread, runner, folder, effective mode and check). Scheduler compares it inside its

@@ -14,6 +14,27 @@ Feature: The chips under the message box
     Then the composer's permission mode is "ask"
     And the "permission" menu shows "Ask before edits" ticked
 
+  @composer.permission
+  Scenario: Picking Full access lifts an email hold and clears the hold indicator
+    When an email holds "Morning brief" on Auto
+    Then the composer's permission mode is "auto"
+    And the composer shows an "email" outside hold
+    And the "permission" menu has a row "[ ] Full access [Lifts email hold]"
+    When I pick "Full access" from the "permission" menu
+    Then the composer's permission mode is "full"
+    And the composer shows no outside hold
+    And the "permission" menu shows "Full access" ticked
+
+  @composer.modelpicker
+  Scenario: Opening the picker brings in newly available Claude and Codex models
+    Given Claude and Codex will each list a new model on the next refresh
+    Then the "model" menu has no row "[ ] Fable 5.2"
+    And the "model" menu has no row "[ ] GPT-6.4-Sol"
+    When I open the model picker
+    Then the "model" menu has a row "[ ] Fable 5.2"
+    And the "model" menu has a row "[ ] GPT-6.4-Sol"
+    And the model chip says "Claude · Fable 5.1"
+
   @composer.modelpicker
   Scenario: The model picker lists the models, marking the default
     Then the "model" menu has a row "[x] Fable 5.1 *"
@@ -77,6 +98,27 @@ Feature: The chips under the message box
     When I open the model picker
     And I click "Unstar: Opus 5.5" in the model picker
 
+  @composer.modelpicker
+  Scenario: Switching pools stays on the active category from the previous pool
+    When I open the model picker
+    And I click "Star: Fable 5.1" in the model picker
+    And I click "Pool: Personal" in the model picker
+    And I click "Provider: Codex" in the model picker
+    And I click "Star: GPT-6.1-Sol" in the model picker
+    And I click "GPT-6.1-Sol" in the model picker
+    Then the model chip says "Personal · GPT-6.1-Sol · Low"
+    When I open the model picker
+    And I click "Pool: Claude" in the model picker
+    And I click "Fable 5.1" in the model picker
+    Then the model chip says "Claude · Fable 5.1"
+    When I open the model picker
+    And I click "Pool: Personal" in the model picker
+    And I click "GPT-6.1-Sol" in the model picker
+    Then the model chip says "Personal · GPT-6.1-Sol · Low"
+    When I open the model picker
+    And I click "Unstar: GPT-6.1-Sol" in the model picker
+    And I click "Unstar: Fable 5.1" in the model picker
+
   # Logins not in any pool get a "No pool" tab at the end of the pool strip
   # (Mike's pick, Option A, 26 Nov): the Swift app is frozen.
   @composer.modelpicker
@@ -128,11 +170,33 @@ Feature: The chips under the message box
     When I open the model picker
     And I click "Provider: OpenCode" in the model picker
     And I click "GPT-6 Astra" in the model picker
+    Then the "model" menu has no row "[ ] High"
+    When OpenCode finishes checking effort levels for GPT-6 Astra
     Then the "model" menu has a row "[ ] High"
     When I open the model picker
     And I click "Big Pickle" in the model picker
     Then the "model" menu has no row "[ ] High"
     And the "model" menu has no row "[x] High"
+
+  @composer.modelpicker @composer.schedulefromsend
+  Scenario: Send once in Persistent mode leaves the next Return at normal effort
+    When I type "Keep checking the build" in the composer
+    Then right-clicking Send doesn't offer "Send once in Persistent mode"
+    When I open the model picker
+    And I click "Pool: Personal" in the model picker
+    And I click "Provider: Codex" in the model picker
+    And I click "GPT-6.3-Astra" in the model picker
+    Then the "model" menu has no row "[ ] Persistent mode"
+    And the model chip says "Personal · GPT-6.3-Astra · Low"
+    And right-clicking Send offers "Send fast once | Send once in Persistent mode | Schedule…"
+    When I open the Send menu from the corner arrow
+    Then the Send menu offers "Send once in Persistent mode" and a time for when tokens reset
+    When I press Escape
+    And I right-click Send and choose "Send once in Persistent mode"
+    Then the runner received "Keep checking the build" at "persistent" speed
+    When I type "How did it go?" in the composer
+    And I press Return
+    Then the runner received "How did it go?" at "ordinary" speed
 
   # The Login line under the effort levels (Mike's pick, 12 Nov): the Swift
   # app is frozen with its "Pinned to … · Unpin" line, so these are GPUI's.
@@ -214,12 +278,32 @@ Feature: The chips under the message box
     When I right-click Send and choose "Schedule…"
     Then the schedule editor is open on a new schedule that sends "Check the backups tonight"
 
-  # The arrow beside Send and its quick times are the GPUI app's; the Swift
-  # app is frozen.
   @composer.schedulefromsend
-  Scenario: The arrow beside Send offers quick times to send the message later
-    When I open the Send later menu beside Send
-    Then the Send later menu offers "Send tomorrow at 9 am…" and a time for when tokens reset
+  Scenario: One fast reply from the Send menu leaves Return alone
+    When I type "Which file is it?" in the composer
+    Then right-clicking Send doesn't offer "Send fast once"
+    When I pick "Opus 5.5" from the "model" menu
+    Then the model chip says "Claude · Opus 5.5"
+    And right-clicking Send offers "Send fast once | Schedule…"
+    When I right-click Send and choose "Send fast once"
+    Then the runner received "Which file is it?" at "claude" speed
+    When I type "And the line?" in the composer
+    And I press Return
+    Then the runner received "And the line?" at "ordinary" speed
+
+  @composer.schedulefromsend
+  Scenario: The corner arrow on Send offers quick times to send the message later
+    When I open the Send menu from the corner arrow
+    Then the Send menu offers "Send tomorrow at 9 am…" and a time for when tokens reset
+
+  # Settings > Appearance > Message box (Mike, 5 Dec): the arrow goes, the
+  # right-click menu stays.
+  @composer.schedulefromsend
+  Scenario: Turning off the corner arrow hides it but keeps Send's right-click menu
+    When I open Settings on "appearance"
+    And I press "Show the corner arrow on Send" in Settings
+    Then there's no corner arrow on Send
+    And right-clicking Send offers "Schedule…"
 
   @composer.schedulefromsend
   Scenario: Send tomorrow opens the schedule editor on Once, at 9 tomorrow morning

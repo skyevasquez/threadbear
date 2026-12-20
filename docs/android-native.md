@@ -67,6 +67,7 @@ what the iPhone has.
 | AppModel's StartingThread (new threads on their way) | `Starting.kt` | 5 |
 | PendingCommand.swift, PendingCommands.swift (a command sent and waited on, and its one watcher; shared/cases/pending-commands.json) | `PendingCommand.kt`, `PendingCommands.kt` | 6 |
 | DesignReviews.swift, ReviewCanvas.swift (the review, its draft and marks, the board's layout, tour, camera and doodles) | `DesignReviews.kt`, `ReviewCanvas.kt` | 8 |
+| The Mac's note_view.rs (a note's pill and box, from the runner's `noteCard` or its sentence; the wait line's and a schedule's pills) and rows/note.rs's `note_buttons` (Wake now; Should've shown me from API 156; the rest go to screens Android hasn't got) | `Notes.kt` (`NoteButton`), drawn by the app's `NotePills.kt` | 9 |
 | The website's ShareControl (web/src/share.tsx): the link from site and slug, what the sheet shows with a tap on its way | `Share.kt` | 7 |
 
 Dictation uses Android's own SpeechRecognizer (on-device where the phone
@@ -78,7 +79,7 @@ between headings (RowFlight), the demo's sample data beyond what tests need.
 Behind the iPhone, and written down where a test keeps it true: the backend API
 74 (search everywhere, the librarian's keywords) in
 `shared/cases/wire-rows.json` (its `differs`, which `WireRowsTest.kt` skips), and
-tool output and a schedule's message drawn as a schedule in docs/parity.md's
+tool output in docs/parity.md's
 Android columns (`runner/src/parity.ts` and `draw-parity.ts`, which check each
 against the kit's calls and the app's code). Answers on a message (API 89) are
 read but drawn as their plain text, and a live page (API 95) shows as a note to

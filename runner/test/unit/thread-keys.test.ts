@@ -190,6 +190,8 @@ for (const mode of MODES) {
         ['accounts.yearToken', { accountId: 'claude-main' }],
         ['accounts.yearToken', { accountId: 'claude-main', runnerId: 'cb921b2447ea', code: 'abcdefgh#ijklmnop' }],
         ['runners.shareLogins', { runnerId: 'cb921b2447ea', on: true }],
+        ['runners.setMemoryAccess', { runnerId: 'cb921b2447ea', on: true }],
+        ['runners.memoryAccess', {}],
         ['panels.convexKey', { threadId: me.id, panelId: 'x' }],
         ['no.such.method', {}],
       ];
@@ -211,7 +213,8 @@ for (const mode of MODES) {
 }
 
 test('every read the gate lets through is a real read, not a change', () => {
-  for (const m of GATED_READS) assert.doesNotMatch(m.split('.').pop()!, /^(create|update|delete|set|save|respond|press|trust|run|pair|revoke|restart|answer|edit|share|move|merge|send)/i, m);
+  for (const m of GATED_READS) assert.doesNotMatch(m.split('.').pop()!, /^(create|update|delete|set|save|respond|press|trust|run|pair|revoke|restart|answer|edit|share|move|merge|send|refresh)/i, m);
+  assert.equal(GATED_READS.has('usage.refresh'), false);
 });
 
 test('a thread on Full access still has the lot, through its key', async () => {
@@ -260,6 +263,8 @@ test("a Full access thread can't make a year-long token, here or on another runn
     }
     // Nor send this Mac's logins to another runner (login-share.ts).
     await assert.rejects(c.call('runners.shareLogins', { runnerId: 'cb921b2447ea', on: true }), /user's to do/);
+    // Nor choose which computers get this Mac's memory (memory-access.ts).
+    await assert.rejects(c.call('runners.setMemoryAccess', { runnerId: 'cb921b2447ea', on: true }), /user's to do/);
     c.close();
   } finally {
     await server.close();
@@ -1743,6 +1748,8 @@ test("which page's Data view is open, and when its rows change, reaches the app 
     owner.onNotification((m) => heard.owner.push(m));
     agent.onNotification((m) => heard.agent.push(m));
     h.runner.publish({ method: 'artifacts.dataChanged', params: { path: '/Users/me/party.html' } });
+    // The Live pages list names files from every thread and folder.
+    h.runner.publish({ method: 'artifacts.updated', params: { pages: [] } });
     // A note every client gets, after it: once both have it, the first has arrived where it was going.
     h.runner.publish({ method: 'recipes.updated', params: {} });
     const until = Date.now() + 5000;
@@ -1752,6 +1759,8 @@ test("which page's Data view is open, and when its rows change, reaches the app 
     assert.ok(heard.owner.includes('artifacts.dataChanged'));
     assert.ok(heard.agent.includes('recipes.updated'));
     assert.ok(!heard.agent.includes('artifacts.dataChanged'));
+    assert.ok(heard.owner.includes('artifacts.updated'));
+    assert.ok(!heard.agent.includes('artifacts.updated'));
     owner.close();
     agent.close();
   } finally {

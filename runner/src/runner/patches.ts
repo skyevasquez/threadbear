@@ -12,6 +12,7 @@ import { Projects } from '../projects.ts';
 import { threadEnv } from '../restart.ts';
 import { paths } from '../config.ts';
 import { isDirectory } from '../fsutil.ts';
+import { inProtectedOutside, offDataVolume } from '../secrets-guard.ts';
 import { checkReach, commandFiles, isPatchFile, type ClaudeVerdict } from '../patch-trust.ts';
 import type { AgentWrite } from '../adapters/types.ts';
 import { CLAUDE_PATCH_ID, claudeCommands, claudeOptions, settingsCommands, settingsNamedPaths, type ClaudeOptions } from '../claude-trust.ts';
@@ -23,15 +24,15 @@ import { realpath, repoTop } from '../module-scan.ts';
 import { trustBoundEnv } from '../script-trust.ts';
 import { plainShell } from '../system-tools.ts';
 import { liveCommandEnv } from '../shell-allowlist.ts';
-import { SCAN_SHOWN_MS, codeOfUnhashedPatch, commandShown, shellWords, type CodeScan, type UnsureWhy } from '../unhashed-scan.ts';
+import { SCAN_SHOWN_MS, codeOfUnhashedPatch, commandShown, type CodeScan, type UnsureWhy } from '../unhashed-scan.ts';
 import type { EditsAsk } from '../trust-off-thread.ts';
-export { codeOfUnhashedPatch, commandShown, shellWords, type UnsureWhy };
 import fs from '../trusted-fs.ts';
 import os from 'node:os';
 import path from 'node:path';
 import type { ThreadState, Turn } from '../runner.ts';
 import type { ThreadRecord } from '../store.ts';
 import { FOLDER_CACHE_MS, HOOK_TELL_CHARS, HOOK_TELL_LIMIT, LIVE_POLL_MS, LIVE_SHARE_MS, PATCHES_TTL_MS } from './timings.ts';
+import { runningSession } from '../cli-session.ts';
 import { safeStart } from '../safe-cut.ts';
 
 // The files in a Claude login's folder that hold its user settings.
@@ -47,7 +48,7 @@ function redact(text: string): string {
 }
 
 // What's said in the thread and Patches when a patch makes every edit ask.
-export function editsAskText(patch: string, why: UnsureWhy | undefined): string {
+function editsAskText(patch: string, why: UnsureWhy | undefined): string {
   return redact(editsAskWords(patch, why));
 }
 
@@ -472,6 +473,7 @@ export const patchesPart = {
   //
   // - The runner's own data dir: patch-trust.json is the trust itself,
   //   runner.json names the CLIs it runs.
+  // - Every added agent plugin's folder: its skills and MCP servers.
   // - Every Claude login's user settings (by their own name and what a link
   //   to them points at) and the paths their commands name, there yet or
   //   not, from the login's folder, the thread's or absolute: they run in
@@ -489,13 +491,28 @@ export const patchesPart = {
   writeRunsAsCode(this: Runner, rec: ThreadRecord, file: string): CodeWrite {
     const cwd = rec.cwd;
     const home = this.panelsRoot ?? os.homedir();
-    const real = canonicalPath(file).toLowerCase();
-    const same = (f: string) => canonicalPath(f).toLowerCase() === real;
+    // (A Mac's data volume by its other name is the same file: secrets-guard.ts, offDataVolume.)
+    const real = offDataVolume(canonicalPath(offDataVolume(path.resolve(file)))).toLowerCase();
+    const same = (f: string) => offDataVolume(canonicalPath(f)).toLowerCase() === real;
     if (runsAsCodeByName(file, home)) return true;
     try {
-      const data = canonicalPath(this.cfg.home).toLowerCase();
+      const data = offDataVolume(canonicalPath(this.cfg.home)).toLowerCase();
       const rel = path.relative(data, real);
       if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) return true;
+      // And what the runner runs or reads outside it: where a link in the
+      // data dir leads (a linked runner.json's target is the setting), and
+      // the email watcher's scripts, which run by themselves as a
+      // schedule's check does (secrets-guard.ts, protectedOutside).
+      if (inProtectedOutside(file, this.cfg.home, cwd)) return true;
+      // ask_secret's answers beside the data folder: an answer's .askpass
+      // helper is a script sudo, ssh and git run (config.ts paths.answers).
+      if (isInside(real, offDataVolume(canonicalPath(paths.answers(this.cfg.home))).toLowerCase())) return true;
+      // An added agent plugin's folder: its skills are instructions later
+      // sessions follow and its servers run, once the owner trusts the
+      // folder as it is (Daybreak 249).
+      for (const dir of this.pluginFolders?.() ?? []) {
+        if (isInside(real, offDataVolume(canonicalPath(dir)).toLowerCase())) return true;
+      }
       if (same(path.join(os.homedir(), '.claude.json'))) return true;
       const logins = new Set([path.join(os.homedir(), '.claude'), ...this.accounts.list().filter((a) => a.provider === 'claude' && a.configDir).map((a) => a.configDir!)]);
       // A settings file straight in a login's folder by its name, there yet
@@ -510,6 +527,7 @@ export const patchesPart = {
         for (const f of fs.readdirSync(dir)) if (LOGIN_SETTINGS.test(f)) settings.push({ file: path.join(dir, f), dir });
       }
       for (const rel of ['.claude/settings.json', '.claude/settings.local.json']) settings.push({ file: path.join(cwd, rel), dir: cwd });
+      const seenCommands = new Set<string>();
       for (const s of settings) {
         if (same(s.file)) return true;
         if (settingsNamedPaths(s.file, s.dir, os.homedir(), cwd).some(same)) return true;
@@ -522,7 +540,12 @@ export const patchesPart = {
         // for him, in the fix's report).
         for (const command of settingsCommands(s.file)) {
           const text = command.replace(/\$\{?CLAUDE_CONFIG_DIR\}?/g, s.dir).replace(/\$\{?CLAUDE_PROJECT_DIR\}?/g, cwd);
-          for (const from of new Set([cwd, s.dir])) if (commandFiles(text, from).files.some(same)) return true;
+          for (const from of new Set([cwd, s.dir])) {
+            const key = `${from}\0${text}`;
+            if (seenCommands.has(key)) continue;
+            seenCommands.add(key);
+            if (commandFiles(text, from).files.some(same)) return true;
+          }
         }
       }
       const found = claudeCommands(cwd, home);
@@ -535,9 +558,23 @@ export const patchesPart = {
       // that can't be followed makes every edit in its repo ask: what it
       // runs there isn't known.
       const checks = this.scheduleChecks?.() ?? [];
-      // A check the runner handing over is running, that doesn't say what.
-      let checkUnsure = (checks as { unknown?: boolean }).unknown === true;
+      // A check the runner handing over is running, that doesn't say what;
+      // or any live Claude session in this folder (or in a child folder
+      // containing the edited file) that started with project settings before
+      // this folder became an unchecked container, so no thread here can
+      // silently edit its hook helpers.
+      const cwdCanon = canonicalPath(cwd).toLowerCase();
+      const liveTrustedClaude = Boolean(found?.silent) && [...this.threads.values()].some((t) => {
+        if (!runningSession(t.rt) || t.rec.provider !== 'claude' || t.rt.claudeSkipped) return false;
+        const tCwd = canonicalPath(t.rec.cwd).toLowerCase();
+        return tCwd === cwdCanon || (isInside(tCwd, cwdCanon) && isInside(real, tCwd));
+      });
+      let checkUnsure = (checks as { unknown?: boolean }).unknown === true || liveTrustedClaude;
+      const seenChecks = new Set<string>();
       for (const c of checks) {
+        const key = `${c.cwd}\0${c.command}`;
+        if (seenChecks.has(key)) continue;
+        seenChecks.add(key);
         const reach = checkReach(c.command, c.cwd);
         if (reach.files.some(same)) return true;
         if (reach.problem && isInside(real, canonicalPath(reach.top).toLowerCase())) checkUnsure = true;
@@ -642,7 +679,7 @@ export const patchesPart = {
       if (gen === this.claudeChecksGen && (!now || now.at <= at)) this.claudeChecks.set(key, hit);
     }
     const v = hit.verdict ?? this.patchTrust.checkClaude(cwd, opts, hit.look);
-    if (v.trusted) return undefined;
+    if (v.trusted || (v.reason === 'unchecked' && v.silent)) return undefined;
     if (v.reason === 'unchecked') return { id: CLAUDE_PATCH_ID, source: 'claude', ...(v.files.length ? { file: v.files[0] } : {}), error: `Skipped, and can't be trusted as they are: ${v.problem}` };
     const helpers = [...v.files.slice(1), ...v.named];
     return { id: CLAUDE_PATCH_ID, source: 'claude', file: v.files[0], untrusted: v.reason, hash: v.hash, ...(helpers.length ? { helpers } : {}), ...(v.grants?.length ? { grants: v.grants } : {}) };
@@ -656,7 +693,10 @@ export const patchesPart = {
     rt.claudeNoted = v.hash;
     const what = v.files.map((f) => path.relative(st.rec.cwd, f)).join(' and ') || 'its .claude folders';
     if (v.reason === 'unchecked') {
-      this.emit(st, { type: 'system.note', text: `Skipped this folder's Claude Code hooks, commands, permissions and environment settings (${what}): ${v.problem} Its other settings and CLAUDE.md still apply.` }, rt.turn?.turnId);
+      const lead = v.files.length
+        ? `Skipped this folder's Claude Code hooks, commands, permissions and environment settings (${what})`
+        : `Skipped this folder's project Claude Code settings`;
+      this.emit(st, { type: 'system.note', text: `${lead}: ${v.problem} Its other settings and CLAUDE.md still apply.` }, rt.turn?.turnId);
       return;
     }
     const why = v.reason === 'changed' ? 'they changed since you trusted them' : "you haven't trusted them yet";
@@ -753,7 +793,7 @@ export const patchesPart = {
     };
   },
 
-  // Cloud deployments in the Convex panel's project, through its CLI.
+  // The Convex panel's deployments: its own, and the project's cloud ones through its CLI.
   async convexPanelDeployments(this: Runner, threadId: string, panelId: string, refresh = false): Promise<ConvexDeployments> {
     const { convex, folder } = this.convexPanelContext(threadId, panelId);
     return this.convexKeys.deployments(folder, convex, refresh);
@@ -787,7 +827,7 @@ export const patchesPart = {
     const st = this.mustGet(threadId);
     const panel = this.patchSet(st).panels.find((p) => p.id === panelId);
     if (!panel) throw new RpcError(ErrorCode.badParams, `This thread has no panel called ${panelId}`);
-    if (!panel.convex) throw new RpcError(ErrorCode.badParams, `${panelId} isn't a Convex cloud deployment's panel`);
+    if (!panel.convex) throw new RpcError(ErrorCode.badParams, `${panelId} isn't a Convex deployment's panel`);
     const { deployment } = panel.convex;
     const starts = [st.rec.cwd, ...(this.projects?.foldersFor(st.rec) ?? []).map((f) => f.folder)];
     const folder = convexFolderFor(deployment, starts, this.panelsRoot ?? os.homedir());

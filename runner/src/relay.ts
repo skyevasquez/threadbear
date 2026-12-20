@@ -39,13 +39,17 @@
 // an app has it subscribed, through a 15-row tail and its one threads row;
 // older rows are read once by page and kept here, and a tail that skips past
 // what's held reads the gap once rather than leave a hole.
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { Clock, TimerHandle } from './clock.ts';
 import type { Logger } from './log.ts';
+import { extForMediaType } from './media.ts';
 import type { Notification } from './runner.ts';
 import type { RemoteThread, RemoteThreads } from './thread-index.ts';
 import type { Download, Post, Subscribe, Upload } from './sync.ts';
 import { picturesSaid, withoutCountLine } from './pictures.ts';
-import { EFFORT_LEVELS, ErrorCode, RpcError, isEffortLevel, remoteCreateMode, type Account, type AskAnswer, type LabReviewLedger } from './protocol.ts';
+import { EFFORT_LEVELS, ErrorCode, MISSING_LOGIN_PREFIX, RpcError, isEffortLevel, isPermissionMode, remoteCreateMode, type Account, type AgentMark, type AskAnswer, type DesignReview, type ImageRef, type LabReviewLedger, type ReviewDraft, type ReviewShot } from './protocol.ts';
 import { PUT_AWAY, RelayOverrides, UNTIL_RESTART, type OverrideKey, type OverridePatch } from './relay-overrides.ts';
 import { seal } from './secrets.ts';
 
@@ -107,9 +111,25 @@ const HIBERNATE_MS = 120_000;
 // (convex/sync.ts MAX_COMMAND_FILES), as a phone's may.
 const MAX_PICTURES = 6;
 // The backend that takes them (convex/relay.ts commandPictures); an older
-// one drops them and sends the words alone. sync.ts RELAY_PICTURES_API_VERSION,
-// not imported so this module doesn't load the whole sync.
+// one drops them and sends the words alone.
 const PICTURES_API = 63;
+// The backend that keeps an agent's mark on a send (convex/relay.ts
+// commandArgs, `by: "agent"`); an older one drops it, and that runner takes
+// the words as Mike's.
+const AGENT_SEND_API = 134;
+// A `create` command says the thread that asked is held back by outside content.
+const HELD_CREATE_API = 135;
+// A `create` command says an agent's thread asked for it, and which (`by:
+// "agent"`, `starter`).
+const AGENT_CREATE_API = 136;
+// From this one a `create` can say its replies come back to its starter
+// (`passedBack`, far-reports.ts), so it puts itself away there once it's
+// finished; one from before drops it and the thread stays out, as before.
+// And a send can be a note from this runner's own tools (`by: "runner"`,
+// origin "runner"); one from before drops the mark, and that runner takes
+// the words as Mike's.
+const PASSED_BACK_API = 138;
+const RUNNER_SEND_API = 138;
 // From this one a thread's rows can include a login's notes (role "note"),
 // for a runner that asks: one from before would draw a note as a tool call
 // and take the last turn's card away, so the backend leaves them out
@@ -124,9 +144,25 @@ const SETTINGS_API = 77;
 // An effort change for a thread there (convex/relay.ts commandArgs,
 // convex/sync.ts finishCommand, version.ts 112).
 const EFFORT_API = 112;
+// From this one relay:queueCommand keeps an unarchive's `verdict:
+// "shouldHaveShown"` (Quiet inbox's "Should've shown me"); before it the
+// backend drops it, so it isn't sent, and the thread just comes back.
+const SHOULD_HAVE_SHOWN_API = 156;
 // Deleting an archived thread on a virtual runner (convex/boxes.ts
 // deleteThread, version.ts 119).
 const DELETE_BOX_THREAD_API = 119;
+// Design reviews on another runner from the desktop app (convex/relay.ts
+// designReviews, respondReview, reviewImages; version.ts 131).
+const RELAY_REVIEWS_API = 131;
+const REVIEW_IMAGES_FN = 'relay:reviewImages';
+const REVIEW_ID = /^[a-zA-Z0-9-]{1,200}$/;
+const REVIEW_SRC = /^review:[a-zA-Z0-9-]{1,200}:([a-f0-9]{64})$/;
+const REVIEW_ASSETS_WAIT_MS = 10_000;
+const REVIEW_ASSETS_POLL_MS = 250;
+const REVIEW_ASSETS_LATE_WAIT_MS = 60_000;
+const REVIEW_ASSETS_LATE_POLL_MS = 2_000;
+const REVIEW_ASSET_MAX_BYTES = 16 * 1024 * 1024;
+const SAFE_CACHE_PART = /^[A-Za-z0-9_-]{1,200}$/;
 // The pictures pasted into that runner's messages (convex/relay.ts
 // picturesAtSeqs): an older backend hasn't the query, so messages show as
 // their words alone, as before.
@@ -208,7 +244,7 @@ export type RelayRow = {
   wakeReason?: string;
   at: string;
 };
-export type RowButton = { id: string; title: string; kind: 'start' | 'send'; target?: string; pressedThreadId?: string; failed?: string };
+type RowButton = { id: string; title: string; kind: 'start' | 'send'; target?: string; pressedThreadId?: string; failed?: string };
 type Page = { messages: RelayRow[]; hasMore: boolean };
 // One picture pasted into a message there: `n` is which, `path` where it is
 // on that runner's Mac, `url` its file in file storage.
@@ -273,7 +309,7 @@ export type RelayThreadRow = {
   effortInUse?: string;
   needs?: 'you' | 'nothing';
   pendingApproval?: Pending;
-  asks?: { action: string; why?: string; reply?: string; options?: string[]; optionNotes?: string[]; suggested?: number; links?: { title: string; url: string }[]; ticked?: boolean }[];
+  asks?: { action: string; why?: string; reply?: string; options?: string[]; optionNotes?: string[]; rule?: { title: string; remove?: string[]; add?: string[] }; suggested?: number; links?: { title: string; url: string }[]; ticked?: boolean }[];
   asksSeq?: number;
   next?: string[];
   nextPick?: 'one';
@@ -284,6 +320,8 @@ export type RelayThreadRow = {
   review?: LabReviewLedger;
   // The turn review and looseEnds are from (API 76): they go on its end only.
   cardTurn?: string;
+  // Pending design reviews waiting on this thread (API 15; surfaced in relay summary).
+  pendingReviews?: number;
   lastActivityAt?: string;
   // Whether it's shared (the threads row's `share`; the sidebar's table has none).
   share?: { access?: string; slug?: unknown };
@@ -292,6 +330,10 @@ export type RelayThreadRow = {
 // slot: the request's relay seq; the answer goes at slot + 1.
 export type Card = { pending: Pending; slot: number; resolved?: { decision: string; message?: string } };
 type Watch = {
+  // A mutation still needs a complete reply when the thread drops out of
+  // the index while the command is on its way. Never broadcast this copy.
+  lastListed: RemoteThread;
+  shareDeferred?: boolean;
   threadId: string;
   runnerId: string;
   rows: Map<number, RelayRow>;
@@ -325,6 +367,8 @@ type Watch = {
   endsSaid?: string;
   // The threads row's modelInUse/effort/effortInUse last told to the app (noteSettings), as JSON.
   settingsSaid?: string;
+  // Pending design reviews count last told to the app (notePendingReviews).
+  pendingReviewsSaid?: number;
   // A recheckPlans read under way.
   rechecking?: boolean;
   // Pictures pasted into its messages, by row seq, in order (readPictures).
@@ -389,7 +433,7 @@ export type RelaySource = {
 // A picture the app imported for a message (media.import), read only from
 // this runner's inbox, so a client can't have any other file here posted to
 // Convex by naming it.
-export type ReadPicture = (file: string) => { bytes: Uint8Array; mediaType: string } | { skip: string };
+type ReadPicture = (file: string) => { bytes: Uint8Array; mediaType: string } | { skip: string };
 export type RelayDeps = {
   // The backend, with the owner key; undefined while sync is off or the
   // backend is older than API 44 (sync.ts relaySource).
@@ -401,6 +445,8 @@ export type RelayDeps = {
   movingOf?: (threadId: string, runnerId?: string) => RemoteThread['moving'];
   publish: (n: Notification) => void;
   readPicture?: ReadPicture;
+  // Local private cache folder for another runner's design review stills/media.
+  reviewsCacheDir?: string;
   // Whether an app connection is subscribed to the thread (rpc.ts).
   subscribed: (threadId: string) => boolean;
   // This runner's own sync runner id, so a live watch stops if a thread moves here
@@ -426,10 +472,13 @@ const TOOL_NAMES: Record<string, string> = { command: 'Bash', read: 'Read', edit
  * sending it back (Codex's review, 12 Nov), and a guess given to the app
  * can't be taken back.
  */
-export function planOutcome(plan: RelayRow, newerPlan: boolean): 'go' | 'revise' | undefined {
+function planOutcome(plan: RelayRow, newerPlan: boolean): 'go' | 'revise' | undefined {
   if (plan.planDecision) return plan.planDecision;
   return newerPlan ? 'revise' : undefined;
 }
+
+// Whether a card (its request, or its answer one after) is on this seq.
+const onCard = (cards: Card[], seq: number): boolean => cards.some((c) => c.slot === seq || c.slot + 1 === seq);
 
 /** A thread's held rows and row as transcript events, oldest first, in relay seqs. Pure, so a page and the live stream agree. */
 export function relayEvents(threadId: string, rows: RelayRow[], row: RelayThreadRow | null, cards: Card[], olderMore: boolean, runnerName: string, settled = true, bodies?: Map<number, HeldBody>, pictures?: Map<number, RelayPicture[]>): RelayEvent[] {
@@ -452,6 +501,7 @@ export function relayEvents(threadId: string, rows: RelayRow[], row: RelayThread
     const prev = sorted[i - 1];
     const next = sorted[i + 1];
     const base = r.seq * SCALE;
+    const missingLogin = r.role === 'note' && r.text.startsWith(MISSING_LOGIN_PREFIX);
     if (r.turn && (prev ? prev.turn !== r.turn : !olderMore)) {
       out.push(env(base, r, { type: 'turn.started', turnId: r.turn, ...(r.wokeBy ? { wokeBy: r.wokeBy } : {}) }));
     }
@@ -469,6 +519,8 @@ export function relayEvents(threadId: string, rows: RelayRow[], row: RelayThread
       if (went) out.push(env(base + 2, r, { type: 'plan.resolved', itemId, decision: went }));
     } else if (r.role === 'assistant') {
       out.push(env(base + 1, r, { type: 'assistant.text', itemId: `relay-${r.seq}`, text: r.text, ...(r.summary ? { summary: true } : {}) }));
+    } else if (missingLogin) {
+      out.push(env(base + 1, r, { type: 'error', message: r.text }));
     } else if (r.role === 'note') {
       // That runner's thread moved to another login, or is waiting for
       // room: the app keeps these on show (is_login_note in
@@ -484,7 +536,11 @@ export function relayEvents(threadId: string, rows: RelayRow[], row: RelayThread
       // Finished once anything follows it, or its turn has ended.
       if (next || !running) {
         out.push(env(base + 2, r, { type: 'tool.result', itemId, ok: true, text: `The output is kept on ${runnerName}.`, truncated: false, images: [], heldBack: { seq: r.seq } }));
-        const body = bodies?.get(r.seq);
+        // Not when an old runner's second card is on the body's seqs (a card
+        // placed after this row, at 5 and 6): emit sends a seq once, so one of
+        // the two never went, the card's request maybe (relay-property.test.ts,
+        // 4 Dec). The row says its output is kept there, as before it's read.
+        const body = onCard(cards, base + 5) || onCard(cards, base + 6) ? undefined : bodies?.get(r.seq);
         if (body?.state === 'withheld') {
           out.push(env(base + 6, r, { type: 'tool.result', itemId, ok: true, text: `This is kept on ${runnerName}: what this tool read or ran can hold secrets, so its output doesn't go through Convex.`, truncated: false, images: [] }));
         } else if (body?.state === 'text') {
@@ -506,7 +562,7 @@ export function relayEvents(threadId: string, rows: RelayRow[], row: RelayThread
           }
           // Two seqs for diffs, unless an old runner's card is on them. A tool that
           // changed more files says which.
-          const free = [base + 3, base + 4].filter((seq) => !cards.some((c) => c.slot === seq || c.slot + 1 === seq));
+          const free = [base + 3, base + 4].filter((seq) => !onCard(cards, seq));
           const shown = diffs.slice(0, free.length);
           shown.forEach((d, n) => out.push(env(free[n]!, r, { type: 'edit.diff', itemId, path: d.path, hunks: d.hunks })));
           const more = diffs.slice(shown.length).map((d) => d.path);
@@ -530,10 +586,10 @@ export function relayEvents(threadId: string, rows: RelayRow[], row: RelayThread
         env(base + 7, r, {
           type: 'turn.completed',
           turnId: r.turn,
-          // The row says only that the last turn failed, not why: the error
-          // stays on that runner. Without this a signed-out login on bruce
-          // read on this Mac as an empty reply (canary, 13 Nov).
-          ...(last && row?.status === 'error' ? { outcome: 'failed', error: `The last turn failed on ${runnerName}. Open it there to see why, or send a message to try again.` } : { outcome: 'completed' }),
+          // Apart from the missing-login note the cause stays on the runner.
+          ...(missingLogin ? { outcome: 'failed', error: r.text }
+            : last && row?.status === 'error' ? { outcome: 'failed', error: `The last turn failed on ${runnerName}. Open it there to see why, or send a message to try again.` }
+            : { outcome: 'completed' }),
           durationMs: Math.max(0, Date.parse(r.at) - (Number.isFinite(started) ? started : Date.parse(r.at))),
           ...(last && row?.needs ? { needs: row.needs } : {}),
           ...(asks ? { asks } : {}),
@@ -679,6 +735,15 @@ export class Relay {
   // Incremented on forget(threadId) so in-flight remote mutations that finish
   // after local adoption/forget never recreate overrides or publish stale summaries.
   private inFlightMutations = new Map<string, Set<symbol>>();
+  // Last fetched remote reviews, by "<threadId>/<reviewId>", so a respond can
+  // hand back the updated DesignReview without another round trip, plus
+  // whether that remote runner advertised `canReplyImages: true`, and any
+  // late-arriving asset refresh timers.
+  private remoteReviews = new Map<string, DesignReview>();
+  private remoteReplyImagesOk = new Map<string, boolean>();
+  private reviewRefreshTimers = new Map<string, TimerHandle>();
+  private reviewRefreshGen = new Map<string, number>();
+  private nextReviewRefreshGen = 0;
   private sweepTimer?: TimerHandle;
   private reads = 0;
   // What those reads brought back, as JSON bytes (about what Convex bills
@@ -693,6 +758,11 @@ export class Relay {
     this.sweepTimer?.cancel();
     this.sweepTimer = undefined;
     this.inFlightMutations.clear();
+    this.remoteReviews.clear();
+    this.remoteReplyImagesOk.clear();
+    for (const timer of this.reviewRefreshTimers.values()) timer.cancel();
+    this.reviewRefreshTimers.clear();
+    this.reviewRefreshGen.clear();
     const list = [...this.watches.values()];
     this.watches.clear();
     for (const w of list) {
@@ -707,6 +777,22 @@ export class Relay {
     this.inFlightMutations.delete(threadId);
     this.made.delete(threadId);
     this.overrides.delete(threadId);
+    const prefix = `${threadId}/`;
+    for (const key of [...this.remoteReviews.keys()]) {
+      if (key.startsWith(prefix)) this.remoteReviews.delete(key);
+    }
+    for (const key of [...this.remoteReplyImagesOk.keys()]) {
+      if (key.includes(`/${threadId}/`)) this.remoteReplyImagesOk.delete(key);
+    }
+    for (const [key, timer] of [...this.reviewRefreshTimers.entries()]) {
+      if (key.startsWith(prefix)) {
+        timer.cancel();
+        this.reviewRefreshTimers.delete(key);
+      }
+    }
+    for (const key of [...this.reviewRefreshGen.keys()]) {
+      if (key.startsWith(prefix)) this.reviewRefreshGen.delete(key);
+    }
     const w = this.watches.get(threadId);
     if (!w) return;
     const watching = w.unsub.length > 0;
@@ -812,7 +898,10 @@ export class Relay {
    * the row, so an unread one is lastSeq 1 and lastSeenSeq 0.
    */
   private summary(threadId: string): Record<string, unknown> {
-    const t = this.withChanges(threadId, this.find(threadId));
+    const listed = this.find(threadId);
+    const base = listed ?? this.watches.get(threadId)?.lastListed;
+    if (!base) throw new RpcError(ErrorCode.threadNotFound, `No thread ${threadId}.`);
+    const t = this.withChanges(threadId, base, Boolean(listed));
     const thread: Record<string, unknown> = {
       id: threadId,
       title: t.title ?? '',
@@ -826,7 +915,7 @@ export class Relay {
       lastSeenSeq: 0,
       runnerId: t.runnerId,
     };
-    for (const k of ['poolId', 'model', 'modelInUse', 'effort', 'effortInUse', 'createdAt', 'lastActivityAt', 'snoozedUntil', 'archivedAt', 'starredAt', 'coordinatorProjectId', 'startedBy', 'asked', 'keywords', 'waitState'] as const) {
+    for (const k of ['poolId', 'model', 'modelInUse', 'effort', 'effortInUse', 'createdAt', 'lastActivityAt', 'snoozedUntil', 'archivedAt', 'starredAt', 'startedBy', 'asked', 'keywords', 'waitState'] as const) {
       if (t[k] !== undefined) thread[k] = t[k];
     }
     const moving = t.moving ?? this.deps.movingOf?.(threadId, t.runnerId);
@@ -839,6 +928,8 @@ export class Relay {
     const w = this.watches.get(threadId);
     const ends = w && this.looseEndsOf(w);
     if (ends) thread.looseEnds = ends;
+    const pendingReviews = pendingReviewsOf(w?.row);
+    if (pendingReviews) thread.pendingReviews = pendingReviews;
     return thread;
   }
 
@@ -861,7 +952,7 @@ export class Relay {
 
   /** The loose ends, said to the app as they change (thread.updated), as noteShare says the share. */
   private noteLooseEnds(w: Watch): void {
-    if (!this.active(w)) return;
+    if (!this.active(w) || !this.find(w.threadId)) return;
     const ends = this.looseEndsOf(w);
     const said = JSON.stringify(ends ?? null);
     if (said === w.endsSaid) return;
@@ -894,7 +985,7 @@ export class Relay {
 
   /** A watched thread's modelInUse/effort/effortInUse, said to the app as they change there (thread.updated). */
   private noteSettings(w: Watch): void {
-    if (!this.active(w) || !w.row) return;
+    if (!this.active(w) || !this.find(w.threadId) || !w.row) return;
     const thread = this.summary(w.threadId);
     const shown = this.settingsOf(thread);
     const said = JSON.stringify(shown);
@@ -906,13 +997,25 @@ export class Relay {
     this.deps.publish({ method: 'thread.updated', params: { thread: { ...thread, ...(share ? { share } : {}) } } } as unknown as Notification);
   }
 
+  /** A watched thread's pending design review count, said to the app as it changes. */
+  private notePendingReviews(w: Watch): void {
+    if (!this.active(w) || !this.find(w.threadId) || !w.row) return;
+    const count = pendingReviewsOf(w.row) ?? 0;
+    if (count === w.pendingReviewsSaid) return;
+    const first = w.pendingReviewsSaid === undefined;
+    w.pendingReviewsSaid = count;
+    if (first && count === 0) return;
+    const share = toShare(w.row.share);
+    this.deps.publish({ method: 'thread.updated', params: { thread: { ...this.summary(w.threadId), ...(share ? { share } : {}) } } } as unknown as Notification);
+  }
+
   /** The row with active pending/settling overrides from here (`overrides`). */
-  private withChanges<T extends Partial<RemoteThread>>(threadId: string, row: T | undefined): T & RowSettings {
+  private withChanges<T extends Partial<RemoteThread>>(threadId: string, row: T, listed = true): T & RowSettings {
     const w = this.watches.get(threadId);
     const rs = this.rowSettingsOf(w);
     const base: Record<string, unknown> = { ...row, ...rs };
     if (!this.overrides.has(threadId)) return base as T & RowSettings;
-    const { out, activeNonEffort } = this.overrides.apply(threadId, base, Boolean(row), Boolean(w?.row), this.deps.clock.now());
+    const { out, activeNonEffort } = this.overrides.apply(threadId, base, listed, Boolean(w?.row), this.deps.clock.now());
     // The row's state is from before the change: without it the app's own
     // rule draws the change (Codex's review, 23 Nov). Effort never moves waitState.
     if (activeNonEffort) delete out.waitState;
@@ -930,19 +1033,25 @@ export class Relay {
     // modelInUse), which its sidebar row doesn't have: the app makes the
     // summary from that row, so without them here the next list took them off.
     const ends = new Map<string, unknown>();
+    const pendingReviews = new Map<string, number>();
     const watchedSettings = new Set<string>();
     for (const w of this.watches.values()) {
+      if (w.shareDeferred && remote.threads.some((t) => t.threadId === w.threadId)) this.noteShare(w);
       const e = this.looseEndsOf(w);
       if (e) ends.set(w.threadId, e);
+      const pr = pendingReviewsOf(w.row);
+      if (pr) pendingReviews.set(w.threadId, pr);
       const rs = this.rowSettingsOf(w);
       if (rs.modelInUse || rs.effort || rs.effortInUse) watchedSettings.add(w.threadId);
     }
-    if (!this.overrides.size && !ends.size && !watchedSettings.size) return remote;
+    if (!this.overrides.size && !ends.size && !pendingReviews.size && !watchedSettings.size) return remote;
     return {
       ...remote,
       threads: remote.threads.map((t) => {
-        const row = this.overrides.has(t.threadId) || watchedSettings.has(t.threadId) ? this.withChanges(t.threadId, t) : t;
-        return ends.has(t.threadId) ? ({ ...row, looseEnds: ends.get(t.threadId) } as RemoteThread) : (row as RemoteThread);
+        let row: Record<string, unknown> = this.overrides.has(t.threadId) || watchedSettings.has(t.threadId) ? this.withChanges(t.threadId, t) : t;
+        if (ends.has(t.threadId)) row = { ...row, looseEnds: ends.get(t.threadId) };
+        if (pendingReviews.has(t.threadId)) row = { ...row, pendingReviews: pendingReviews.get(t.threadId) };
+        return row as RemoteThread;
       }),
     };
   }
@@ -962,6 +1071,10 @@ export class Relay {
    */
   private noteShare(w: Watch): void {
     if (!this.active(w) || !w.row) return;
+    // The index has no share field. Retry on its next list even if this
+    // watched thread never changes again.
+    w.shareDeferred = !this.find(w.threadId);
+    if (w.shareDeferred) return;
     const share = toShare(w.row.share);
     const said = JSON.stringify(share ?? null);
     if (said === w.shareSaid) return;
@@ -978,7 +1091,7 @@ export class Relay {
       this.assertActive(w);
       if (share && share.access === access && share.slug !== notSlug) {
         // Said in this reply, so not again when the watch sees the row.
-        w.shareSaid = JSON.stringify(share);
+        if (this.find(w.threadId)) w.shareSaid = JSON.stringify(share);
         return share;
       }
       // Off with no link ever made: nothing to show, and nothing to wait for.
@@ -1068,6 +1181,7 @@ export class Relay {
   private publishSummary(threadId: string): Record<string, unknown> {
     const w = this.watches.get(threadId);
     const thread = this.summary(threadId);
+    if (!this.find(threadId)) return thread;
     if (w?.row) w.settingsSaid = JSON.stringify(this.settingsOf(thread));
     const share = w?.row ? toShare(w.row.share) : undefined;
     this.deps.publish({ method: 'thread.updated', params: { thread: { ...thread, ...(share ? { share } : {}) } } } as unknown as Notification);
@@ -1094,7 +1208,7 @@ export class Relay {
     const t = this.find(threadId);
     if (!t) throw new RpcError(ErrorCode.threadNotFound, `No thread ${threadId}.`);
     if (!w) {
-      w = { threadId, runnerId: t.runnerId, rows: new Map(), bodies: new Map(), olderMore: true, loaded: false, row: null, cards: new Map(), decided: new Map(), given: new Set(), unsub: [], usedAt: this.deps.clock.now(), pictures: new Map(), pictureAsked: new Map(), pictureWait: new Map(), pictureFresh: new Map(), pictureWaiters: new Set() };
+      w = { lastListed: t, threadId, runnerId: t.runnerId, rows: new Map(), bodies: new Map(), olderMore: true, loaded: false, row: null, cards: new Map(), decided: new Map(), given: new Set(), unsub: [], usedAt: this.deps.clock.now(), pictures: new Map(), pictureAsked: new Map(), pictureWait: new Map(), pictureFresh: new Map(), pictureWaiters: new Set() };
       this.watches.set(threadId, w);
     } else if (w.runnerId !== t.runnerId) {
       // Moved to another runner while watched: its commands go to the one
@@ -1102,6 +1216,7 @@ export class Relay {
       // old one's anyway). The events are the thread's, wherever it runs.
       w.runnerId = t.runnerId;
     }
+    w.lastListed = t;
     w.usedAt = this.deps.clock.now();
     this.sweepSoon();
     return w;
@@ -1148,6 +1263,7 @@ export class Relay {
     this.noteShare(w);
     this.noteLooseEnds(w);
     this.noteSettings(w);
+    this.notePendingReviews(w);
     const running = row ? RUNNING.has(row.status) : true;
     // Ends its turn once its last messages have had a moment to arrive.
     if (!running && wasRunning && live) this.settle(w);
@@ -1744,12 +1860,20 @@ export class Relay {
     try {
       commandId = await src.post('mutation', 'relay:queueCommand', { key: src.key, runnerId, ...(threadId ? { threadId } : {}), kind, args });
     } catch (e) {
+      const data = (e as { data?: { kind?: unknown; message?: unknown } } | null)?.data;
+      if (threadId && data?.kind === 'notFound' && data.message === 'no such thread') {
+        throw new RpcError(ErrorCode.threadNotFound, `Thread ${threadId} is no longer relayed.`);
+      }
       throw new RpcError(ErrorCode.other, `Couldn't reach ${name} through Convex: ${(e as Error)?.message ?? e}`);
     }
     const subscribe = src.subscribe;
     if (!subscribe) return { state: 'pending' };
     // With a budget, even the first wait ends by it (the queue call itself may have been slow).
-    const ms = opts.settleBy !== undefined ? Math.max(LAST_WAIT_MS, Math.min(opts.ms ?? TAKE_MS, opts.settleBy - this.deps.clock.now())) : (opts.ms ?? TAKE_MS);
+    // The backend can spend up to 80 seconds checking a Fly shutdown
+    // followed by a cold start. Keep observing this same command throughout.
+    const waking = (this.runner(runnerId)?.wakeUntil ?? 0) > this.deps.clock.now() && ['create', 'send', 'respond', 'press', 'respondReview'].includes(kind);
+    const budget = waking ? REPLY_BUDGET_MS : (opts.ms ?? TAKE_MS);
+    const ms = opts.settleBy !== undefined ? Math.max(LAST_WAIT_MS, Math.min(budget, opts.settleBy - this.deps.clock.now())) : budget;
     return new Promise((resolve, reject) => {
       let unsub: (() => void) | undefined;
       let finished = false;
@@ -1778,7 +1902,11 @@ export class Relay {
         (v) => {
           const s = v as { state: string; note?: string; threadId?: string; result?: unknown } | null;
           if (!s) return end(() => reject(new RpcError(ErrorCode.other, `${name} didn't get it.`)));
-          if (s.state === 'failed') return end(() => reject(new RpcError(ErrorCode.other, s.note ?? `${name} couldn't do that.`)));
+          if (s.state === 'failed') {
+            // commandState carries the note but no error code (sync.failUntaken).
+            const missing = threadId && (s.note === 'That thread has gone.' || s.note === 'That thread is on another runner now.');
+            return end(() => reject(new RpcError(missing ? ErrorCode.threadNotFound : ErrorCode.other, s.note ?? `${name} couldn't do that.`)));
+          }
           if (s.state === 'taken' && settleBy !== undefined) taken = s;
           else if (s.state === 'done' || (s.state === 'taken' && !opts.done)) {
             return end(() => resolve({ ...s, ...(typeof commandId === 'string' ? { commandId } : {}) }));
@@ -1795,6 +1923,11 @@ export class Relay {
   // runner, or a tool from before it): the row goes on saying it's kept there.
   private async heldBody(w: Watch, seq: number | undefined): Promise<{ state: string | null }> {
     if (seq === undefined || !Number.isSafeInteger(seq)) throw new RpcError(ErrorCode.other, 'seq is required');
+    // An old runner's card on the output's seqs: the stub stands, as
+    // relayEvents shows it, rather than saying it was read (cross-lab review,
+    // 4 Dec). Asked again after the fetch, as a card can come meanwhile.
+    const underCard = () => onCard([...w.cards.values()], seq * SCALE + 5) || onCard([...w.cards.values()], seq * SCALE + 6);
+    if (underCard()) return { state: null };
     const held = w.bodies.get(seq);
     if (held) return { state: held.state };
     let body: HeldBody = null;
@@ -1813,7 +1946,7 @@ export class Relay {
       w.bodies.set(seq, body);
       this.emit(w);
     }
-    return { state: body?.state ?? null };
+    return { state: underCard() ? null : (body?.state ?? null) };
   }
 
   private mustBeOnline(runnerId: string): void {
@@ -1901,6 +2034,7 @@ export class Relay {
         const seen = relaySeen(p.relaySeen, after);
         const said = w.shareSaid;
         const settingsSaid = w.settingsSaid;
+        const pendingReviewsSaid = w.pendingReviewsSaid;
         await this.load(w);
         this.assertActive(w);
         this.retryGap(w);
@@ -1931,12 +2065,34 @@ export class Relay {
           w.settingsSaid = undefined;
           this.noteSettings(w);
         }
+        if (w.pendingReviewsSaid === pendingReviewsSaid) {
+          w.pendingReviewsSaid = undefined;
+          this.notePendingReviews(w);
+        }
         return { events, inProgress: [] };
       }
       case 'threads.heldBody':
         return this.heldBody(w, num(p.seq));
       case 'threads.send': {
         const text = typeof p.text === 'string' ? p.text : '';
+        // An agent's (rpc-gate.ts marks a thread's own send notOwner, with
+        // the ceiling it reaches and what holds it back): said to that
+        // runner too, which else takes the words as Mike's own. Never with
+        // answers to a card, which only his apps send.
+        const agent = p.notOwner === true;
+        if (agent) this.needsBackend(w, AGENT_SEND_API, "An agent's message to a thread");
+        // A note from this runner's own tools (origin "runner": a red CI
+        // watch, a check-in), sent with the owner's key: that runner's note,
+        // with why it woke the thread, never Mike's words (13 Dec 2026).
+        // Never an agent's: the gate drops a thread's origin.
+        const tools = !agent && p.origin === 'runner';
+        if (tools) this.needsBackend(w, RUNNER_SEND_API, "A note from Threadbear's own tools to a thread");
+        const reach = { ...(isPermissionMode(p.ceiling) ? { ceiling: p.ceiling } : {}), ...(typeof p.outside === 'string' && p.outside ? { outside: p.outside.slice(0, 40) } : {}) };
+        const whose = agent
+          ? { by: 'agent', ...reach }
+          : tools
+            ? { by: 'runner', ...(typeof p.wakeReason === 'string' && p.wakeReason ? { wakeReason: p.wakeReason.slice(0, 200) } : {}), ...reach }
+            : Array.isArray(p.answers) && p.answers.length ? { answers: p.answers } : {};
         const started = this.deps.clock.now();
         // The runner it was checked against (rpc.ts mustReachShown), held
         // through the uploads: the watch may follow a move meanwhile, and
@@ -1944,7 +2100,7 @@ export class Relay {
         // that no longer has the thread).
         const to = w.runnerId;
         const r = await this.withPictures(to, p.images, started, (images) =>
-          this.command(to, threadId, 'send', { text, ...(Array.isArray(p.answers) && p.answers.length ? { answers: p.answers } : {}), ...(images.length ? { images } : {}) }, images.length ? { settleBy: started + REPLY_BUDGET_MS } : {}),
+          this.command(to, threadId, 'send', { text, ...whose, ...(images.length ? { images } : {}) }, images.length ? { settleBy: started + REPLY_BUDGET_MS } : {}),
         );
         // Not taken in TAKE_MS: it waits in the backend for that runner.
         return { turnId: '', ...(r.state === 'pending' ? { queued: true } : {}) };
@@ -2010,7 +2166,9 @@ export class Relay {
         const changes: [Record<string, unknown>, Partial<RemoteThread>][] = [];
         if (typeof p.title === 'string') changes.push([{ title: p.title }, { title: p.title }]);
         if (typeof p.archived === 'boolean') {
-          changes.push(p.archived ? [{ archive: true, ...(typeof p.verdict === 'string' ? { verdict: p.verdict } : {}), ...(p.archivedBy === 'agent' ? { by: 'agent' } : {}) }, { archivedAt: now }] : [{ unarchive: true }, { archivedAt: undefined }]);
+          // `why` for the note it leaves there (from 19 Dec 2026; an older backend drops it).
+          const why = typeof p.why === 'string' && p.why ? { why: p.why } : {};
+          changes.push(p.archived ? [{ archive: true, ...(typeof p.verdict === 'string' ? { verdict: p.verdict } : {}), ...(p.archivedBy === 'agent' ? { by: 'agent' } : {}), ...why }, { archivedAt: now }] : [{ unarchive: true, ...(p.verdict === 'shouldHaveShown' && (this.src().apiVersion ?? 0) >= SHOULD_HAVE_SHOWN_API ? { verdict: 'shouldHaveShown' } : {}), ...why }, { archivedAt: undefined }]);
         }
         if (typeof p.starred === 'boolean') changes.push([{ star: p.starred }, { starredAt: p.starred ? (t?.starredAt ?? now) : undefined }]);
         if ('snoozedUntil' in p) {
@@ -2022,7 +2180,9 @@ export class Relay {
         // runner's threads.update takes them together. A folder, pool or mode
         // change still isn't possible this way.
         const settings = ['accountId', 'model', 'effort', 'carryOn'] as const;
-        const known = new Set(['threadId', 'title', 'archived', 'verdict', 'archivedBy', 'starred', 'snoozedUntil', ...settings, 'byAgent', 'unconfine']);
+        const known = new Set(['threadId', 'title', 'archived', 'verdict', 'archivedBy', 'starred', 'snoozedUntil', ...settings, 'byAgent', 'unconfine', 'why']);
+        // The backend's snooze command has no "or if inbox empties" yet: the app offers it only for this Mac's threads.
+        if (p.wakeOnEmptyInbox === true) this.unsupported(w, 'Waking it when the Inbox empties');
         if (Object.keys(p).some((k) => !known.has(k) && p[k] !== undefined)) this.unsupported(w, 'Changing its folder, pool or mode');
         if (settings.some((k) => p[k] !== undefined)) {
           if (changes.length) throw new RpcError(ErrorCode.badParams, `Change ${this.runnerName(w.runnerId)}'s thread's login, model or effort on its own, not with anything else.`);
@@ -2213,6 +2373,75 @@ export class Relay {
         const done = await this.command(w.runnerId, threadId, 'slashCommands', {}, { done: true, ms: CALL_MS });
         return { commands: Array.isArray(done.result) ? done.result : [] };
       }
+      case 'reviews.list': {
+        this.needsBackend(w, RELAY_REVIEWS_API, 'Design reviews');
+        const done = await this.command(w.runnerId, threadId, 'designReviews', {}, { done: true, ms: CALL_MS });
+        const raw = (done.result as { reviews?: unknown } | undefined)?.reviews;
+        const list: DesignReview[] = Array.isArray(raw)
+          ? raw
+              .filter((r): r is { id: string; title: string } => Boolean(r && typeof r === 'object' && typeof (r as { id?: unknown }).id === 'string' && typeof (r as { title?: unknown }).title === 'string'))
+              .map((r) => ({ id: r.id, title: r.title, options: [], status: 'pending', revision: 0, createdAt: '', updatedAt: '', draft: { notes: {} } }))
+          : [];
+        return { reviews: list };
+      }
+      case 'reviews.get': {
+        this.needsBackend(w, RELAY_REVIEWS_API, 'Design reviews');
+        const reviewId = String(p.reviewId ?? '');
+        if (!REVIEW_ID.test(reviewId)) throw new RpcError(ErrorCode.badParams, 'Invalid review id.');
+        const review = await this.fetchRemoteReview(w, reviewId);
+        return { review };
+      }
+      case 'reviews.respond': {
+        this.needsBackend(w, RELAY_REVIEWS_API, 'Design reviews');
+        const reviewId = String(p.reviewId ?? '');
+        const revision = Number(p.revision);
+        if (!REVIEW_ID.test(reviewId) || !Number.isSafeInteger(revision) || revision < 0) {
+          throw new RpcError(ErrorCode.badParams, 'Invalid review or revision.');
+        }
+        const rawDraft = (p.draft && typeof p.draft === 'object' && !Array.isArray(p.draft) ? p.draft : null) as ReviewDraft | null;
+        if (!rawDraft) throw new RpcError(ErrorCode.badParams, 'Invalid review answer.');
+        const notesObj = rawDraft.notes && typeof rawDraft.notes === 'object' && !Array.isArray(rawDraft.notes) ? rawDraft.notes : {};
+        const notes = Object.entries(notesObj)
+          .filter(([, text]) => typeof text === 'string')
+          .map(([id, text]) => ({ id, text }));
+        const wireDraft: Record<string, unknown> = { notes };
+        if (typeof rawDraft.pickedId === 'string') wireDraft.pickedId = rawDraft.pickedId;
+        if (Array.isArray(rawDraft.pickedIds)) wireDraft.pickedIds = rawDraft.pickedIds.filter((id): id is string => typeof id === 'string');
+        if (typeof rawDraft.reply === 'string') wireDraft.reply = rawDraft.reply;
+        if (rawDraft.none === true) wireDraft.none = true;
+        const started = this.deps.clock.now();
+        const to = w.runnerId;
+        const replyImages = Array.isArray(rawDraft.images) ? rawDraft.images : [];
+        const key = `${threadId}/${reviewId}`;
+        const capKey = `${to}/${threadId}/${reviewId}`;
+        if (replyImages.length > 0 && this.remoteReplyImagesOk.get(capKey) !== true) {
+          throw new RpcError(
+            ErrorCode.other,
+            `Update ${this.runnerName(to)} to send pictures with a review answer, or send your reply without pictures.`,
+          );
+        }
+        await this.withPictures(to, replyImages, started, (images) =>
+          this.command(
+            to,
+            threadId,
+            'respondReview',
+            {
+              reviewId,
+              revision,
+              draft: { ...wireDraft, ...(images.length ? { replyImages: images.map((_, i) => i) } : {}) },
+              ...(images.length ? { images } : {}),
+            },
+            images.length ? { done: true, ms: REPLY_BUDGET_MS, settleBy: started + REPLY_BUDGET_MS } : { done: true, ms: CALL_MS },
+          ),
+        );
+        const now = new Date(this.deps.clock.now()).toISOString();
+        const prev = this.remoteReviews.get(key);
+        const answered: DesignReview = prev
+          ? { ...prev, status: 'answered', revision: revision + 1, updatedAt: now, draft: rawDraft, response: rawDraft }
+          : { id: reviewId, title: '', options: [], status: 'answered', revision: revision + 1, createdAt: now, updatedAt: now, draft: rawDraft, response: rawDraft };
+        this.remoteReviews.set(key, answered);
+        return { review: structuredClone(answered) };
+      }
       case 'threads.subagent':
         return this.unsupported(w, "Reading a sub-agent's work");
       case 'threads.delete': {
@@ -2239,13 +2468,47 @@ export class Relay {
   /** threads.create with a runnerId that's another runner's: a `create` command, answered with the new thread's id. */
   // `beforeSend`: checked just before the command goes, after any pictures
   // are up (rpc.ts: the thread asking may have been lowered meanwhile).
-  async create(runnerId: string, p: Record<string, unknown>, beforeSend?: () => void): Promise<{ thread: Record<string, unknown> }> {
+  // `own.passedBack`: this runner passes the new thread's replies back to
+  // its starter (cross-runner.ts start, far-reports.ts). Only ever this
+  // runner's own word, never read from a caller's params.
+  async create(runnerId: string, p: Record<string, unknown>, beforeSend?: () => void, own: { passedBack?: true } = {}): Promise<{ thread: Record<string, unknown> }> {
     const args: Record<string, unknown> = { text: String(p.text ?? '') };
     for (const k of ['cwd', 'accountId', 'model', 'effort']) if (typeof p[k] === 'string') args[k] = p[k];
     // Left out, that runner would give it full access, so every mode goes
     // (Plan first as Ask plus a flag, which an older runner reads as Ask)
     // and one this runner doesn't know is refused (remoteCreateMode).
     Object.assign(args, remoteCreateMode(p.permissionMode));
+    // One of this runner's threads asked for it (the gate's startedBy,
+    // cross-runner.ts): said, so that runner records it as started by a
+    // thread and not by the user. A backend from before would drop it and
+    // that runner take the thread as the user's own, so nothing is sent
+    // through one, as with an agent's send (AGENT_SEND_API).
+    const starter = p.startedBy && typeof p.startedBy === 'object' ? (p.startedBy as { threadId?: unknown }).threadId : undefined;
+    if (typeof starter === 'string' && starter) {
+      let src: RelaySource;
+      try {
+        src = this.src();
+      } catch (e) {
+        throw notSent(e);
+      }
+      if ((src.apiVersion ?? 0) < AGENT_CREATE_API) throw notSent(new RpcError(ErrorCode.other, `An agent's new thread on ${this.runnerName(runnerId)} works once your Convex backend is updated, which happens with the next runner update.`));
+      Object.assign(args, { by: 'agent', starter: starter.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64) });
+      if (own.passedBack === true && (src.apiVersion ?? 0) >= PASSED_BACK_API) args.passedBack = true;
+    }
+    // The thread asking is held back by outside content: the new one starts
+    // held back there too (runner/outside.ts). A backend from before would
+    // drop the mark and start it free, so nothing is sent through one.
+    if (typeof p.outside === 'string' && p.outside) {
+      let src: RelaySource;
+      try {
+        src = this.src();
+      } catch (e) {
+        throw notSent(e);
+      }
+      // Nothing went: a request the main Mac claimed for this can be started again (cross-runner.ts).
+      if ((src.apiVersion ?? 0) < HELD_CREATE_API) throw notSent(new RpcError(ErrorCode.other, `Starting a thread on ${this.runnerName(runnerId)} from a thread outside content holds back works once your Convex backend is updated, which happens with the next runner update.`));
+      args.outside = p.outside.slice(0, 40);
+    }
     const started = this.deps.clock.now();
     // With pictures, the fetch is part of the wait: whatever's left of REPLY_BUDGET_MS.
     const done = await this.withPictures(runnerId, p.images, started, (images) => {
@@ -2288,6 +2551,179 @@ export class Relay {
         runnerId,
       },
     };
+  }
+
+  /**
+   * Fetches one design review from another runner (`designReviews` with its id),
+   * waits briefly for its uploaded stills/media in Convex `relay:reviewImages`,
+   * caches them locally under `reviewsCacheDir`, and returns a standard
+   * `DesignReview` whose paths point to those safe local files. If some assets
+   * are still uploading after the initial wait, a bounded background watch
+   * finishes caching them and emits `review.updated` so an open pane refreshes.
+   */
+  private async fetchRemoteReview(w: Watch, reviewId: string): Promise<DesignReview> {
+    const done = await this.command(w.runnerId, w.threadId, 'designReviews', { reviewId }, { done: true, ms: CALL_MS });
+    const raw = (done.result as { review?: unknown } | undefined)?.review as Record<string, unknown> | undefined;
+    if (!raw || typeof raw !== 'object' || typeof raw.id !== 'string') {
+      throw new RpcError(ErrorCode.other, `${this.runnerName(w.runnerId)} didn't return that review.`);
+    }
+    const rawOptions = Array.isArray(raw.options) ? (raw.options as Record<string, unknown>[]) : [];
+    const wanted = new Set<string>();
+    for (const opt of rawOptions) {
+      const shots = Array.isArray(opt.shots) ? (opt.shots as Record<string, unknown>[]) : [];
+      for (const s of shots) {
+        if (s.preview !== false && typeof s.src === 'string' && REVIEW_SRC.test(s.src)) wanted.add(s.src);
+        if (typeof s.media === 'string' && REVIEW_SRC.test(s.media)) wanted.add(s.media);
+      }
+    }
+    const wantedList = [...wanted];
+    const assets = await this.fetchReviewAssets(w.threadId, raw.id, wantedList, REVIEW_ASSETS_WAIT_MS);
+    const now = new Date(this.deps.clock.now()).toISOString();
+    const review = buildRemoteReview(raw, assets, now);
+    const key = `${w.threadId}/${review.id}`;
+    const capKey = `${w.runnerId}/${w.threadId}/${review.id}`;
+    const gen = ++this.nextReviewRefreshGen;
+    this.reviewRefreshGen.set(key, gen);
+    this.remoteReviews.set(key, review);
+    this.remoteReplyImagesOk.set(capKey, raw.canReplyImages === true);
+    if (this.remoteReviews.size > 64) {
+      const oldest = this.remoteReviews.keys().next().value;
+      if (oldest) {
+        this.remoteReviews.delete(oldest);
+        this.reviewRefreshGen.delete(oldest);
+      }
+    }
+    if (this.remoteReplyImagesOk.size > 64) {
+      const oldest = this.remoteReplyImagesOk.keys().next().value;
+      if (oldest) this.remoteReplyImagesOk.delete(oldest);
+    }
+    if (assets.size < wantedList.length) {
+      this.scheduleReviewAssetsRefresh(w, raw, wantedList, assets, gen);
+    } else {
+      this.reviewRefreshTimers.get(key)?.cancel();
+      this.reviewRefreshTimers.delete(key);
+    }
+    return review;
+  }
+
+  private scheduleReviewAssetsRefresh(w: Watch, raw: Record<string, unknown>, wanted: string[], assets: Map<string, ImageRef>, gen: number): void {
+    const reviewId = String(raw.id);
+    const key = `${w.threadId}/${reviewId}`;
+    this.reviewRefreshTimers.get(key)?.cancel();
+    this.reviewRefreshTimers.delete(key);
+    const deadline = this.deps.clock.now() + REVIEW_ASSETS_LATE_WAIT_MS;
+    const step = () => {
+      if (!this.active(w) || this.reviewRefreshGen.get(key) !== gen || this.deps.clock.now() >= deadline) {
+        if (this.reviewRefreshGen.get(key) === gen) this.reviewRefreshTimers.delete(key);
+        return;
+      }
+      const missing = wanted.filter((s) => !assets.has(s));
+      if (!missing.length) {
+        this.reviewRefreshTimers.delete(key);
+        return;
+      }
+      void this.fetchReviewAssets(w.threadId, reviewId, missing, 0)
+        .then((more) => {
+          if (!this.active(w) || this.reviewRefreshGen.get(key) !== gen) return;
+          if (more.size > 0) {
+            for (const [k, v] of more) assets.set(k, v);
+            const current = this.remoteReviews.get(key);
+            if (current && current.revision === (typeof raw.revision === 'number' ? raw.revision : 0) && current.status === String(raw.status ?? 'pending')) {
+              const updated = buildRemoteReview(raw, assets, current.updatedAt);
+              this.remoteReviews.set(key, updated);
+              this.deps.publish({ method: 'thread.event', params: { threadId: w.threadId, event: { type: 'review.updated', review: updated } } } as unknown as Notification);
+            }
+          }
+          if (assets.size < wanted.length && this.deps.clock.now() < deadline && this.active(w) && this.reviewRefreshGen.get(key) === gen) {
+            this.reviewRefreshTimers.set(key, this.deps.clock.setTimeout(step, REVIEW_ASSETS_LATE_POLL_MS));
+          } else if (this.reviewRefreshGen.get(key) === gen) {
+            this.reviewRefreshTimers.delete(key);
+          }
+        })
+        .catch(() => {
+          if (this.reviewRefreshGen.get(key) === gen) this.reviewRefreshTimers.delete(key);
+        });
+    };
+    this.reviewRefreshTimers.set(key, this.deps.clock.setTimeout(step, REVIEW_ASSETS_LATE_POLL_MS));
+  }
+
+  private async fetchReviewAssets(threadId: string, reviewId: string, sources: string[], waitMs: number): Promise<Map<string, ImageRef>> {
+    const out = new Map<string, ImageRef>();
+    const cacheRoot = this.deps.reviewsCacheDir;
+    const src = this.deps.source();
+    if (!sources.length || !cacheRoot || !src?.download) return out;
+    const safeThread = threadId.replace(/[^A-Za-z0-9_-]/g, '_');
+    const safeReview = reviewId.replace(/[^A-Za-z0-9_-]/g, '_');
+    if (!SAFE_CACHE_PART.test(safeThread) || !SAFE_CACHE_PART.test(safeReview)) return out;
+    const deadline = this.deps.clock.now() + waitMs;
+    type Row = { src: string; url: string; mediaType: string; width?: number; height?: number };
+    const found = new Map<string, Row>();
+    for (;;) {
+      const missing = sources.filter((s) => !found.has(s));
+      if (!missing.length) break;
+      try {
+        const rows = (await this.read(REVIEW_IMAGES_FN, { threadId, sources: missing.slice(0, 80) })) as Row[] | null;
+        if (Array.isArray(rows)) {
+          for (const row of rows) {
+            if (row && typeof row.src === 'string' && typeof row.url === 'string' && typeof row.mediaType === 'string') {
+              found.set(row.src, row);
+            }
+          }
+        }
+      } catch (e) {
+        this.deps.log.debug('relay could not read review assets', { threadId, reviewId, error: String(e) });
+        break;
+      }
+      if (found.size >= sources.length || this.deps.clock.now() >= deadline) break;
+      await new Promise<void>((resolve) => {
+        this.deps.clock.setTimeout(resolve, REVIEW_ASSETS_POLL_MS);
+      });
+    }
+    if (!found.size) return out;
+    const dir = ensureReviewCacheDir(cacheRoot, safeThread, safeReview);
+    if (!dir) return out;
+    for (const [assetSrc, row] of found) {
+      const m = REVIEW_SRC.exec(assetSrc);
+      if (!m) continue;
+      const ext = reviewAssetExt(row.mediaType);
+      const file = path.join(dir, `${m[1]}.${ext}`);
+      try {
+        let ready = false;
+        try {
+          const st = fs.lstatSync(file);
+          if (st.isFile() && !st.isSymbolicLink() && st.size <= REVIEW_ASSET_MAX_BYTES) {
+            ready = true;
+          } else {
+            fs.unlinkSync(file);
+          }
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') continue;
+        }
+        if (!ready) {
+          const bytes = await src.download(row.url);
+          if (bytes.byteLength > REVIEW_ASSET_MAX_BYTES) continue;
+          // Re-verify the cache directory chain after the awaited download.
+          if (ensureReviewCacheDir(cacheRoot, safeThread, safeReview) !== dir) continue;
+          const tmp = path.join(dir, `${m[1]}.${crypto.randomBytes(6).toString('hex')}.tmp`);
+          fs.writeFileSync(tmp, bytes, { mode: 0o600, flag: 'wx' });
+          try {
+            fs.renameSync(tmp, file);
+          } catch (renameErr) {
+            fs.rmSync(tmp, { force: true });
+            throw renameErr;
+          }
+        }
+        out.set(assetSrc, {
+          path: file,
+          mediaType: row.mediaType,
+          ...(typeof row.width === 'number' ? { width: row.width } : {}),
+          ...(typeof row.height === 'number' ? { height: row.height } : {}),
+        });
+      } catch (e) {
+        this.deps.log.debug('relay could not download review asset', { threadId, reviewId, src: assetSrc, error: String(e) });
+      }
+    }
+    return out;
   }
 
   async confirmRequestStart(runnerId: string, threadId: string, approvalId: string, docId: string, claim: string): Promise<string> {
@@ -2425,6 +2861,114 @@ function num(x: unknown): number | undefined {
   return typeof x === 'number' && Number.isFinite(x) ? x : undefined;
 }
 
+function decodeRemoteDraft(raw: Record<string, unknown>): ReviewDraft {
+  const notes: Record<string, string> = {};
+  if (raw.notes && typeof raw.notes === 'object' && !Array.isArray(raw.notes)) {
+    for (const [k, v] of Object.entries(raw.notes as Record<string, unknown>)) {
+      if (typeof v === 'string') Object.defineProperty(notes, k, { value: v, enumerable: true, writable: true, configurable: true });
+    }
+  }
+  const out: ReviewDraft = { notes };
+  if (typeof raw.pickedId === 'string') out.pickedId = raw.pickedId;
+  if (Array.isArray(raw.pickedIds)) out.pickedIds = raw.pickedIds.filter((id): id is string => typeof id === 'string');
+  if (typeof raw.reply === 'string') out.reply = raw.reply;
+  if (raw.none === true) out.none = true;
+  return out;
+}
+
+function pendingReviewsOf(row: RelayThreadRow | null | undefined): number | undefined {
+  const n = row?.pendingReviews;
+  return typeof n === 'number' && Number.isSafeInteger(n) && n > 0 && n <= 100 ? n : undefined;
+}
+
+function buildRemoteReview(raw: Record<string, unknown>, assets: Map<string, ImageRef>, now: string): DesignReview {
+  const rawOptions = Array.isArray(raw.options) ? (raw.options as Record<string, unknown>[]) : [];
+  const rawDraft = (raw.draft && typeof raw.draft === 'object' && !Array.isArray(raw.draft) ? raw.draft : {}) as Record<string, unknown>;
+  const draft = decodeRemoteDraft(rawDraft);
+  const status = (typeof raw.status === 'string' ? raw.status : 'pending') as DesignReview['status'];
+  const options: DesignReview['options'] = rawOptions.map((opt) => {
+    const rawShots = Array.isArray(opt.shots) ? (opt.shots as Record<string, unknown>[]) : [];
+    const shots: ReviewShot[] = rawShots.map((s) => {
+      const still = typeof s.src === 'string' ? assets.get(s.src) : undefined;
+      const media = typeof s.media === 'string' ? assets.get(s.media) : undefined;
+      const image: ImageRef = still ?? { path: '', mediaType: 'image/png' };
+      const marks = Array.isArray(s.marks) ? (s.marks as AgentMark[]) : undefined;
+      return {
+        ...(typeof s.title === 'string' ? { title: s.title } : {}),
+        ...(typeof s.note === 'string' ? { note: s.note } : {}),
+        image,
+        ...(media ? { media } : {}),
+        ...(marks?.length ? { marks } : {}),
+      };
+    });
+    const firstImage: ImageRef = shots[0]?.image ?? { path: '', mediaType: 'image/png' };
+    return {
+      id: String(opt.id ?? ''),
+      title: String(opt.optionTitle ?? opt.title ?? ''),
+      ...(typeof opt.question === 'string' ? {question:opt.question, suggested:opt.suggested===true} : {}),
+      ...(typeof opt.note === 'string' ? { note: opt.note } : {}),
+      ...(opt.reference === true ? { reference: true } : {}),
+      image: firstImage,
+      ...(shots.length ? { shots } : {}),
+    };
+  });
+  return {
+    id: String(raw.id),
+    title: String(raw.title ?? ''),
+    ...(typeof raw.note === 'string' ? { note: raw.note } : {}),
+    ...(typeof raw.recommended === 'string' ? { recommended: raw.recommended } : {}),
+    options,
+    status,
+    revision: typeof raw.revision === 'number' && Number.isSafeInteger(raw.revision) ? raw.revision : 0,
+    createdAt: now,
+    updatedAt: now,
+    draft,
+    ...(status === 'answered' ? { response: draft } : {}),
+  };
+}
+
+/** Creates cacheRoot/<thread>/<review> only when cacheRoot's parent, cacheRoot, and every child are real directories, never symlinks. */
+function ensureReviewCacheDir(cacheRoot: string, safeThread: string, safeReview: string): string | undefined {
+  try {
+    const parent = path.dirname(cacheRoot);
+    const parts = [parent, cacheRoot, path.join(cacheRoot, safeThread), path.join(cacheRoot, safeThread, safeReview)];
+    for (const dir of parts) {
+      let st: fs.Stats | undefined;
+      try {
+        st = fs.lstatSync(dir);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') return undefined;
+      }
+      if (!st) {
+        fs.mkdirSync(dir, { mode: 0o700 });
+        st = fs.lstatSync(dir);
+      }
+      if (!st.isDirectory() || st.isSymbolicLink()) return undefined;
+    }
+    return parts[3];
+  } catch {
+    return undefined;
+  }
+}
+
+const REVIEW_MEDIA_EXT: Record<string, string> = {
+  'text/html': 'html',
+  'video/mp4': 'mp4',
+  'video/quicktime': 'mov',
+  'video/webm': 'webm',
+  'audio/mpeg': 'mp3',
+  'audio/mp4': 'm4a',
+  'audio/aac': 'aac',
+  'audio/wav': 'wav',
+  'audio/ogg': 'ogg',
+  'audio/flac': 'flac',
+};
+
+function reviewAssetExt(mediaType: string): string {
+  const clean = mediaType.split(';')[0]!.trim().toLowerCase();
+  return REVIEW_MEDIA_EXT[clean] ?? extForMediaType(clean);
+}
+
 function describe(method: string): string {
   switch (method) {
     case 'threads.edit':
@@ -2446,7 +2990,7 @@ function describe(method: string): string {
 // A thread's reply buttons as the app's buttons.list has them, from its rows:
 // the newest row's state of each, oldest first. A row only names the kind
 // and where it goes, so `start`/`send` carry that and no brief.
-export function buttonsOf(rows: RelayRow[]): Record<string, unknown>[] {
+function buttonsOf(rows: RelayRow[]): Record<string, unknown>[] {
   const out = new Map<string, Record<string, unknown>>();
   for (const r of [...rows].sort((a, b) => a.seq - b.seq)) {
     for (const b of r.buttons ?? []) {

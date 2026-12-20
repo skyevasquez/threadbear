@@ -26,17 +26,15 @@ import {
   withShortLivedProcess,
   type AppServerOptions,
   type AppServerTimings,
-  type OversizedLine,
 } from './appserver.ts';
 import { runsAsCodeByName } from '../../code-writes.ts';
 import { exposure } from '../../patch-exposure.ts';
-import { hookTrust, sameHome, shareCodexHome, type MainHook } from '../../codex-home-share.ts';
+import { dropPluginLoginCopies, hookTrust, sameHome, shareCodexHome, type MainHook } from '../../codex-home-share.ts';
 import { CodexApprovals, type OpenMcpCall, type TrackedFileChange } from './approvals.ts';
 import { CodexTools, dynamicToolSpecs, toolGuidance, type ToolDefinition } from './tools.ts';
-import { CodexNormalizer, errorKind, limitsFromAccount, limitsFromRateLimits } from './normalize.ts';
+import { CodexNormalizer, errorKind, isCodexAuthError, limitsFromAccount, limitsFromRateLimits } from './normalize.ts';
 import { placePictures } from '../../pictures.ts';
 import { parseCommand, type SlashCommand } from '../../slash-commands.ts';
-import { ARCHIVE_READ_TOOL_NAMES } from '../../coordinator-policy.ts';
 import type {
   CodexNormalizerLike,
   ConsumeAccountRateLimitResetCreditResponse,
@@ -63,7 +61,7 @@ export type CodexTimings = AppServerTimings & {
   closingRetryForMs: number; // ... for at most this long
   terminateMs: number; // backgroundTerminals list/terminate after an interrupt
 };
-export const DEFAULT_CODEX_TIMINGS: CodexTimings = {
+const DEFAULT_CODEX_TIMINGS: CodexTimings = {
   requestMs: 30_000,
   turnStartMs: 60_000,
   spawnRetryMs: 1000,
@@ -76,10 +74,10 @@ export const DEFAULT_CODEX_TIMINGS: CodexTimings = {
   terminateMs: 5000,
 };
 
-export type NormalizerFactory = (ctx: NormalizerContext, o: { threadId: string }) => CodexNormalizerLike;
+type NormalizerFactory = (ctx: NormalizerContext, o: { threadId: string }) => CodexNormalizerLike;
 
 // How long readLimits waits for Codex's answer before giving up.
-export const READ_LIMITS_TIMEOUT_MS = 30_000;
+const READ_LIMITS_TIMEOUT_MS = 30_000;
 
 export type CodexAdapterDeps = {
   // What the next process starts (E's codexBinary(): Threadbear's own copy,
@@ -92,7 +90,9 @@ export type CodexAdapterDeps = {
   toolsFor?: (threadId: string) => ToolDefinition[];
   // MCP servers a thread gets besides config.toml's, read at each start or
   // resume (Agent Archive's and trusted Agent Plugins, with their experiments on).
-  mcpServers?: (opts?: { coordinator?: boolean }) => Record<string, { command: string; args: string[] } | RunnerMcpServer>;
+  sharedConnectors?: Pick<import('../../shared-connectors.ts').SharedConnectors, 'checkCodex'>;
+  replaceGateway?: (url: string) => boolean;
+  mcpServers?: (opts?: { threadId?: string; provider?: string; login?: string }) => Record<string, { command: string; args: string[] } | RunnerMcpServer>;
   // ~/.codex: a session on any other login first has it share that
   // home's instructions, hooks, skills and config.toml, and gets the trust
   // its hooks have there (codex-home-share.ts, readyHome). Unset in tests.
@@ -237,6 +237,10 @@ export class CodexAdapter implements AgentAdapter {
   private async readyHome(account: Account): Promise<Record<string, unknown>> {
     const main = this.deps.codexMainDir;
     try {
+      // Every home, ~/.codex too: a plugin's second copy of the login
+      // spoils it on the next refresh.
+      const dropped = dropPluginLoginCopies(account.configDir);
+      if (dropped.length) this.deps.log.warn('removed a second copy of a Codex login', { account: account.id, removed: dropped });
       if (!main || !fs.existsSync(main) || sameHome(main, account.configDir)) return {};
       const facts = await this.mainHome(main);
       const report = shareCodexHome(main, account.configDir, facts.credentialsStore);
@@ -336,10 +340,23 @@ export class CodexAdapter implements AgentAdapter {
         const deadline = new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(new Error('account/rateLimits/read took too long')), READ_LIMITS_TIMEOUT_MS);
         });
+        const read = () => p.request<GetAccountRateLimitsResponse>('account/rateLimits/read', null);
+        // An expired access token: this read doesn't renew it (a turn does),
+        // and a login held out of room runs no turns (THREADBEAR-3T), so ask
+        // Codex to refresh it and read once more. A refresh that fails throws
+        // its own error: a spent refresh token's says so (limit-recheck counts
+        // the login signed out, for a day), and one from being offline doesn't.
+        // Refused again after a refresh, the second read's 401 does the same.
+        const readRenewing = () =>
+          read().catch(async (e: unknown) => {
+            if (!isCodexAuthError(String(e))) throw e;
+            await p.request('account/read', { refreshToken: true });
+            return read();
+          });
         try {
           const [rateLimits, acct] = await Promise.race([
             Promise.all([
-              p.request<GetAccountRateLimitsResponse>('account/rateLimits/read', null),
+              readRenewing(),
               p.request<GetAccountResponse>('account/read', {}).catch(() => null),
             ]),
             deadline,
@@ -455,6 +472,7 @@ export function codexModelChoices(rows: unknown[]): ModelChoice[] {
       const levels = row.supportedReasoningEfforts.map((e) => (e as { reasoningEffort?: unknown })?.reasoningEffort).filter(isEffortLevel);
       if (levels.length) choice.effortLevels = levels;
     }
+    if (Array.isArray(row.serviceTiers) && row.serviceTiers.some(tier => tier?.id === 'priority')) choice.supportsFastMode = true;
     if (isEffortLevel(row.defaultReasoningEffort)) choice.defaultEffort = row.defaultReasoningEffort;
     out.push(choice);
   }
@@ -464,20 +482,20 @@ export function codexModelChoices(rows: unknown[]): ModelChoice[] {
 // Threadbear's two permission modes in Codex's terms (docs/archive/step4-plan.md,
 // "Permission modes"). approvalsReviewer is always sent: another account's
 // config.toml could route approvals to Codex's auto-reviewer instead.
-export function threadPolicy(mode: PermissionMode): Pick<ThreadStartParams, 'approvalPolicy' | 'approvalsReviewer' | 'sandbox'> {
+function threadPolicy(mode: PermissionMode): Pick<ThreadStartParams, 'approvalPolicy' | 'approvalsReviewer' | 'sandbox'> {
   return mode === 'full'
     ? { approvalPolicy: 'never', sandbox: 'danger-full-access', approvalsReviewer: 'user' }
     : { approvalPolicy: 'on-request', sandbox: 'read-only', approvalsReviewer: 'user' };
 }
 
-export function turnPolicy(mode: PermissionMode): Pick<TurnStartParams, 'approvalPolicy' | 'approvalsReviewer' | 'sandboxPolicy'> {
+function turnPolicy(mode: PermissionMode): Pick<TurnStartParams, 'approvalPolicy' | 'approvalsReviewer' | 'sandboxPolicy'> {
   const sandboxPolicy: SandboxPolicy = mode === 'full' ? { type: 'dangerFullAccess' } : { type: 'readOnly', networkAccess: false };
   return { approvalPolicy: mode === 'full' ? 'never' : 'on-request', sandboxPolicy, approvalsReviewer: 'user' };
 }
 
 // Sent on thread/start and on every resume: the rollout doesn't keep config
 // overrides (spike 3).
-export function threadConfig(threadId: string, key?: string): Record<string, unknown> {
+function threadConfig(threadId: string, key?: string): Record<string, unknown> {
   return {
     // Adds to config.toml's own [shell_environment_policy.set] rather than
     // replacing it (spike 3), so the commands Codex runs know their thread
@@ -490,44 +508,6 @@ export function threadConfig(threadId: string, key?: string): Record<string, unk
     // chronicle..." (Mike has chronicle on).
     suppress_unstable_features_warning: true,
   };
-}
-
-// A Codex coordinator stays read-only. Codex runs MCP tools without asking,
-// and config.toml's servers and plugins can make changes (node_repl,
-// connectors, cua-driver), so its process starts with plugins and apps off,
-// every configured server but Agent Archive is switched off for its thread,
-// and the session refuses to start if any other server still offers tools.
-// Agent Archive is kept only when Threadbear supplies it (its own command
-// and args) and config.toml's entry of that name adds nothing that changes
-// how it runs (an env like NODE_OPTIONS could load other code into it), and
-// then only with its read tools (Codex's review, 26 Nov 2026).
-export const COORDINATOR_CODEX_ARGS = ['--disable', 'plugins', '--disable', 'apps'];
-const COORDINATOR_MCP_KEEP = 'agent-archive';
-const PLAIN_ARCHIVE_KEYS = new Set(['command', 'args', 'enabled', 'startup_timeout_sec', 'tool_timeout_sec']);
-
-function plainArchiveEntry(entry: unknown): boolean {
-  if (entry === undefined) return true;
-  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
-  // config/read adds environment_id "local" to every entry (0.172).
-  return Object.entries(entry).every(([k, v]) => PLAIN_ARCHIVE_KEYS.has(k) || (k === 'environment_id' && v === 'local') || v === null || (Array.isArray(v) && v.length === 0) || (typeof v === 'object' && v !== null && Object.keys(v).length === 0));
-}
-
-// configured: config/read's mcp_servers. supplied: Threadbear's own archive
-// server is in this session's config.
-export function coordinatorMcpOff(configured: Record<string, unknown>, supplied: boolean): Record<string, unknown> {
-  const keep = supplied && plainArchiveEntry(configured[COORDINATOR_MCP_KEEP]);
-  const names = new Set([...Object.keys(configured), ...(supplied ? [COORDINATOR_MCP_KEEP] : [])]);
-  return Object.fromEntries([...names].flatMap((n): [string, unknown][] => (n === COORDINATOR_MCP_KEEP && keep ? [[`mcp_servers.${n}.enabled_tools`, [...ARCHIVE_READ_TOOL_NAMES]]] : [[`mcp_servers.${n}.enabled`, false]])));
-}
-
-type McpStatus = { name?: unknown; runtimeStatus?: unknown; tools?: unknown };
-export function coordinatorMcpLeaks(statuses: readonly McpStatus[], keepArchive: boolean): string[] {
-  return statuses.flatMap((s) => {
-    const name = typeof s.name === 'string' ? s.name : '(unnamed)';
-    const tools = s.tools && typeof s.tools === 'object' ? Object.keys(s.tools) : [];
-    if (name === COORDINATOR_MCP_KEEP && keepArchive) return tools.every((t) => ARCHIVE_READ_TOOL_NAMES.includes(t)) ? [] : [name];
-    return s.runtimeStatus === 'disabled' && tools.length === 0 ? [] : [name];
-  });
 }
 
 // Servers as config overrides, beside config.toml's own [mcp_servers].
@@ -664,6 +644,8 @@ export class CodexSession implements AgentSession {
   // or with turn/steer in flight), mapped to how many end_turn calls were
   // refused for each (capped at UNREAD_REFUSALS, like ClaudeSession).
   private notDelivered = new Map<UserInput, number>();
+  // What Stop dropped from a turn ended by closing the process (turnCompleted).
+  private droppedAtExit: string[] = [];
   // The input a turn is starting with, until Codex answers its turn/start:
   // it may wait for the folder's skills first (Codex's fifth review).
   private starting?: UserInput;
@@ -685,6 +667,8 @@ export class CodexSession implements AgentSession {
   private modelChanged = false;
   private effort?: EffortLevel;
   private effortChanged = false;
+  private initialEffort?: EffortLevel;
+  private restoreEffort?: EffortLevel;
   private mode: PermissionMode;
   // This session's tools include end_turn: a turn that ends without it is
   // sent back once (turnCompleted), as Claude's Stop hook does.
@@ -722,23 +706,17 @@ export class CodexSession implements AgentSession {
     this.ctx = ctx;
     this.normalizer = deps.normalizer ? deps.normalizer(ctx, { threadId: opts.threadId }) : new CodexNormalizer(ctx, { log: deps.log });
     const defs = deps.toolsFor?.(opts.threadId) ?? [];
-    this.hasEndTurn = opts.coordinator?.role !== 'helper' && defs.some((d) => d.name === 'end_turn');
+    this.hasEndTurn = defs.some((d) => d.name === 'end_turn');
     this.tools = new CodexTools(defs, {
       requestApproval: (req) => this.sink.requestApproval(req),
       cwd: () => this.cwd,
       mode: () => this.mode,
       rules: () => this.rules,
       addRules: (rules) => this.addRules(rules),
-      ...(opts.coordinator
-        ? {
-            checkCoordinator: (fullName: string, args: Record<string, unknown>) =>
-              opts.coordinator!.checkTool({ name: fullName, input: args, agentId: opts.coordinator!.role === 'helper' ? opts.threadId : undefined }),
-          }
-        : {}),
     });
     this.proc = new AppServerProcess({
       binary: deps.codexBinary(),
-      args: opts.coordinator?.role === 'coordinator' ? [...(deps.codexArgs ?? []), ...COORDINATOR_CODEX_ARGS] : deps.codexArgs,
+      args: deps.codexArgs,
       account: opts.account,
       env: opts.env,
       cwd: opts.cwd,
@@ -760,6 +738,7 @@ export class CodexSession implements AgentSession {
       requestQuestion: (req) => this.sink.requestQuestion(req),
       rules: () => this.rules,
       addRules: (rules) => this.addRules(rules),
+      planFirst: () => this.mode === 'plan',
       note: (text) => this.sink.output({ kind: 'event', event: { type: 'system.note', text } }),
       cwd: () => this.cwd,
       turnCwd: (turnId) => {
@@ -778,15 +757,8 @@ export class CodexSession implements AgentSession {
         return r;
       },
       now: this.now,
-      fullAccess: () => this.opts.coordinator?.role !== 'coordinator' && this.mode === 'full',
+      fullAccess: () => this.mode === 'full',
       grantedRoot: () => this.exposeSession(),
-      ...(opts.coordinator
-        ? {
-            coordinatorRole: opts.coordinator.role,
-            checkCoordinator: (method: string, input: Record<string, unknown>) =>
-              opts.coordinator!.checkTool({ name: method, input, agentId: opts.coordinator!.role === 'helper' ? opts.threadId : undefined }),
-          }
-        : {}),
     });
     this.proc.onNotification = (method, params) => this.enqueue(() => this.route(method, params));
     this.proc.onRequest = (id, method, params) => this.enqueue(() => this.request(id, method, params));
@@ -813,6 +785,12 @@ export class CodexSession implements AgentSession {
 
   private async boot(): Promise<void> {
     const { opts } = this;
+    // Before an extra login's home shares ~/.codex/skills and before any
+    // app-server starts: reading them also unlinks the skills of an agent
+    // plugin changed since it was trusted (agent-plugins.ts). Read again
+    // below for the thread's own config, as the owner may have turned one
+    // off meanwhile.
+    this.deps.mcpServers?.();
     const home = await this.hooks.readyHome(opts.account);
     await this.proc.start();
     if (this.state !== 'starting') {
@@ -821,18 +799,26 @@ export class CodexSession implements AgentSession {
       await this.proc.close();
       return;
     }
-    const coordinator = opts.coordinator?.role === 'coordinator';
-    const supplied = mcpServerConfig(this.deps.mcpServers?.({ coordinator }));
-    const lockdown = coordinator ? coordinatorMcpOff(await this.configuredMcpServers(opts.cwd), 'mcp_servers.agent-archive.command' in supplied) : {};
-    const keepArchive = coordinator && 'mcp_servers.agent-archive.enabled_tools' in lockdown;
+    const supplied = mcpServerConfig(this.deps.mcpServers?.({ threadId: opts.threadId, provider: 'codex', login: opts.account.id }));
+    const shared = this.deps.sharedConnectors;
+    const login = opts.account.id;
+    if ('mcp_servers.threadbear_shared.url' in supplied && this.deps.replaceGateway) {
+      try {
+        const { connectors } = await this.configuredMcpServers(opts.cwd);
+        if (connectors && typeof connectors === 'object' && 'url' in connectors && typeof connectors.url === 'string' && this.deps.replaceGateway(connectors.url))
+          supplied['mcp_servers.connectors.enabled'] = false;
+      } catch {
+        this.deps.log.warn('Could not check for duplicate connector tools in Codex.');
+      }
+    }
     if (this.state !== 'starting') return;
     const common = {
       cwd: opts.cwd,
       ...(this.model ? { model: this.model } : {}),
-      ...threadPolicy(opts.coordinator?.role === 'coordinator' ? 'ask' : this.mode),
+      ...threadPolicy(this.mode),
       // The thread's projects, as developer instructions: config.toml's
       // own key, set per thread like the rest of threadConfig.
-      config: { ...home, ...threadConfig(opts.threadId, opts.env?.THREADBEAR_THREAD_KEY), ...supplied, ...lockdown, ...(opts.instructions ? { developer_instructions: opts.instructions } : {}) },
+      config: { ...home, ...threadConfig(opts.threadId, opts.env?.THREADBEAR_THREAD_KEY), ...supplied, ...(opts.instructions ? { developer_instructions: opts.instructions } : {}) },
     };
     let res: ThreadStartResponse;
     if (opts.resume) {
@@ -846,8 +832,7 @@ export class CodexSession implements AgentSession {
       const tools = dynamicToolSpecs(defs);
       // With tools, the guidance on using them leads the developer
       // instructions (the namespace description is too short to hold it).
-      const isHelper = opts.coordinator?.role === 'helper';
-      const developer = [!isHelper && tools.length ? toolGuidance(defs) : '', !isHelper && tools.length ? (this.deps.extraGuidance?.() ?? '') : '', opts.instructions ?? ''].filter(Boolean).join('\n\n');
+      const developer = [tools.length ? toolGuidance(defs) : '', tools.length ? (this.deps.extraGuidance?.() ?? '') : '', opts.instructions ?? ''].filter(Boolean).join('\n\n');
       const config = { ...common.config, ...(developer ? { developer_instructions: developer } : {}) };
       const params: ThreadStartParams = { ...common, config, ...(tools.length ? { dynamicTools: tools } : {}) };
       res = await this.proc.request<ThreadStartResponse>('thread/start', params);
@@ -856,10 +841,8 @@ export class CodexSession implements AgentSession {
     const thread = res?.thread;
     if (!thread || typeof thread.id !== 'string') throw new Error('Codex started a thread without an id');
     this.threadId = thread.id;
-    if (coordinator) {
-      const leaks = coordinatorMcpLeaks(await this.mcpStatuses(thread.id), keepArchive);
-      if (leaks.length) throw new Error(`This project coordinator didn't start: on Codex it would still have tools from ${leaks.join(', ')}, which can make changes outside its read-only boundary.`);
-      if (this.state !== 'starting') return;
+    if (shared && 'mcp_servers.threadbear_shared.url' in supplied) {
+      void shared.checkCodex(login, (method, params) => this.proc.request(method, { ...params, threadId: thread.id }, 120_000)).catch(() => this.deps.log.info('Could not verify matching Gmail tools. Keeping both.'));
     }
     this.sentCwd = opts.cwd;
     this.normalizer.setThread?.(thread.id, typeof res.model === 'string' ? res.model : undefined);
@@ -867,7 +850,16 @@ export class CodexSession implements AgentSession {
     this.inPlan = res.collaborationMode?.mode === 'plan';
     this.sink.output({ kind: 'session', nativeSessionId: thread.id, ...(typeof res.model === 'string' ? { model: res.model } : {}) });
     if (this.proc.version) this.sink.output({ kind: 'cliVersion', version: this.proc.version });
-    if (isEffortLevel(res.reasoningEffort)) this.sink.output({ kind: 'effort', level: res.reasoningEffort });
+    if (isEffortLevel(res.reasoningEffort)) {
+      // A resumed rollout may still carry the last turn's override.
+      const previous = this.effort ?? opts.previousEffort;
+      if (opts.resume && res.reasoningEffort === 'persistent' && previous && previous !== 'persistent') {
+        this.initialEffort = this.restoreEffort = previous;
+      } else {
+        this.initialEffort = res.reasoningEffort;
+      }
+      this.sink.output({ kind: 'effort', level: this.restoreEffort ?? res.reasoningEffort });
+    }
     this.state = 'ready';
     // Traffic that came before we knew our id, through the router now.
     const early = this.early;
@@ -878,24 +870,11 @@ export class CodexSession implements AgentSession {
   }
 
   // The effective config's MCP servers for this folder, project layers
-  // included. A coordinator fails closed if Codex can't say.
+  // included.
   private async configuredMcpServers(cwd: string): Promise<Record<string, unknown>> {
     const r = await this.proc.request<{ config?: { mcp_servers?: unknown } }>('config/read', { cwd });
     const servers = r?.config?.mcp_servers;
     return servers && typeof servers === 'object' && !Array.isArray(servers) ? (servers as Record<string, unknown>) : {};
-  }
-
-  private async mcpStatuses(threadId: string): Promise<McpStatus[]> {
-    const out: McpStatus[] = [];
-    let cursor: string | undefined;
-    for (let page = 0; page < 50; page++) {
-      const r = await this.proc.request<{ data?: McpStatus[]; nextCursor?: string | null }>('mcpServerStatus/list', { threadId, detail: 'toolsAndAuthOnly', ...(cursor ? { cursor } : {}) });
-      if (!Array.isArray(r?.data)) throw new Error("Codex didn't list this coordinator's MCP servers.");
-      out.push(...r.data);
-      if (!r.nextCursor) return out;
-      cursor = r.nextCursor;
-    }
-    throw new Error("Codex listed too many MCP servers for this coordinator.");
   }
 
   // thread/resume, with the retries the plan asks for: unarchive once, and
@@ -1012,7 +991,11 @@ export class CodexSession implements AgentSession {
     if (method === 'account/rateLimits/updated') return this.toNormalizer(method, this.rateLimits.update(p));
     if (method === 'configWarning') {
       const text = [p.summary, p.details].filter((x) => typeof x === 'string' && x).join(': ');
-      if (text) this.hooks.notice(`Codex config: ${text}`);
+      // Not a broken config.toml, so not a runner-wide warning banner: Codex
+      // 0.172's multi_agent deprecation, and its note that an untrusted
+      // folder's own .codex config is skipped (Codex still runs there).
+      const benign = text.startsWith('`[features].multi_agent` is deprecated.') || text.includes('until the project is trusted');
+      if (text && !benign) this.hooks.notice(`Codex config: ${text}`);
     }
     this.toNormalizer(method, p);
   }
@@ -1313,16 +1296,21 @@ export class CodexSession implements AgentSession {
     const params: TurnStartParams = {
       threadId: this.threadId!,
       input: inputItems(input),
-      ...turnPolicy(this.opts.coordinator?.role === 'coordinator' ? 'ask' : this.mode),
+      ...turnPolicy(this.mode),
       summary: 'detailed',
     };
+    // serviceTier would also change every subsequent turn.
+    if (input.fastOnce) params.serviceTierForTurn = 'priority';
     if (input.id) params.clientUserMessageId = input.id;
     // Codex keeps the folder, model and effort set on a turn for the turns
     // after it, so each is sent when it's set (the folder only when it moved).
     if (!this.sentCwd || realOrSelf(this.cwd) !== realOrSelf(this.sentCwd)) params.cwd = this.cwd;
     const model = this.model ?? (this.modelChanged ? this.opts.account.defaultModel : undefined);
     if (model) params.model = model;
-    const effort = this.effort ?? (this.effortChanged ? this.ownEffort(model) : undefined);
+    // Codex remembers effort across turns. Send the ordinary level explicitly
+    // on subsequent requests too, even if a command or a failed start intervenes.
+    if (input.persistentOnce) this.restoreEffort = this.normalEffort(model ?? this.liveModel);
+    const effort = input.persistentOnce ? 'persistent' : this.effort ?? this.restoreEffort ?? (this.effortChanged ? this.ownEffort(model) : undefined);
     if (effort) params.effort = effort;
     // "Plan first" is Codex's plan collaboration mode (with the read-only
     // sandbox turnPolicy gives it); its settings need a model by name.
@@ -1333,6 +1321,11 @@ export class CodexSession implements AgentSession {
       this.inPlan = plan;
     }
     return params;
+  }
+
+  private normalEffort(model: string | undefined): EffortLevel {
+    const level = (!this.modelChanged && !this.effortChanged ? this.initialEffort : undefined) ?? this.ownEffort(model);
+    return level && level !== 'persistent' ? level : 'medium';
   }
 
   // Back to "the model's own level" after an effort was set in this
@@ -1383,6 +1376,11 @@ export class CodexSession implements AgentSession {
     const cmd = parseCommand(input.text);
     if (!cmd || !this.threadId) return this.turnStart(params);
     const name = cmd.name.toLowerCase();
+    // These native commands bypass turn/start and inherit the thread's effort.
+    if (this.restoreEffort && (name === 'compact' || (name === 'review' && !params.cwd))) {
+      await this.proc.request('thread/settings/update', { threadId: this.threadId, effort: params.effort });
+      if (turn.interruptRequested) throw new Error('Stopped before the command started.');
+    }
     if (name === 'compact' && params.cwd) {
       this.sentCwd = sentBefore;
       turn.cwd = sentBefore;
@@ -1653,6 +1651,8 @@ export class CodexSession implements AgentSession {
       // The runner's turn ends with the session (as interrupted, since Stop
       // was pressed), and the next message resumes in a fresh process.
       this.deps.log.warn('could not stop a command after an interrupt; ending the codex process', { threadId: this.opts.threadId });
+      // Its result isn't sent: the exit names what Stop dropped instead.
+      this.droppedAtExit = turn.dropped;
       this.state = 'closing';
       await this.finish();
       return;
@@ -1808,11 +1808,13 @@ export class CodexSession implements AgentSession {
   async setModel(model: string | undefined): Promise<void> {
     if (model !== this.model) this.modelChanged = true;
     this.model = model;
+    if (this.restoreEffort) this.restoreEffort = this.normalEffort(model);
   }
 
   async setEffort(effort: EffortLevel | undefined): Promise<void> {
     if (effort !== this.effort) this.effortChanged = true;
     this.effort = effort;
+    if (this.restoreEffort) this.restoreEffort = this.normalEffort(this.model ?? this.liveModel);
   }
 
   async setPermissionMode(mode: PermissionMode): Promise<void> {
@@ -1866,6 +1868,12 @@ export class CodexSession implements AgentSession {
   private exited(error?: Error, failedStart = false): void {
     if (this.exitedCalled) return;
     this.exitedCalled = true;
+    // Messages it never took, and those Stop dropped, saved for the next
+    // one (SessionSink.exited). Not the one whose turn/start is still out:
+    // Codex may have taken it (turn/started, even a finished turn, can come
+    // before the answer: Codex's reviews), and replaying it would be worse.
+    const starting = this.starting?.id;
+    const unreceived = [...new Set([...this.unstarted(), ...(this.turn?.dropped ?? this.droppedAtExit)])].filter((id) => id !== starting);
     this.endTurnWindow();
     this.endSessionWindow();
     this.state = 'closed';
@@ -1886,7 +1894,7 @@ export class CodexSession implements AgentSession {
       if (tail && !error.message.includes(tail)) error = new Error(`${error.message}\n${tail}`);
     }
     this.resolveExit();
-    this.sink.exited(error);
+    this.sink.exited(error, unreceived.length ? unreceived : undefined);
   }
 
   // For tests and E: the binary this session's process runs.
@@ -1922,7 +1930,6 @@ function sleep(ms: number): Promise<void> {
 }
 
 // Re-exported for the runner's wiring and the tests.
-export type { OversizedLine };
 
 // Whether a reply to an approval lets something write outside Codex's
 // sandbox: an accept of a command or file change, or more filesystem access.
