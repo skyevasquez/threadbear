@@ -140,11 +140,14 @@ own mode, and another thread's key used from under a thread is worth nothing.
 A key used from a process the lookup finds under no thread (one that started a new
 session) is taken at its word, like the token below. A client that isn't under
 a CLI (the app, a terminal, a patch's action, the runner's own jobs) is what it
-says it is, once the lookup has found it. A lookup that can't say (it fails, takes
-over 6 seconds, finds nobody holding the socket, or finds a holder `ps` doesn't
-list) closes the connection with 4503 before any request runs, the owner token's
-and a key's alike, on every system (Daybreak finding 175): an unplaced owner
-token used to count as the owner. A client may connect again. A Mac looks with
+says it is, once the lookup has found it. The installed app, opened by a
+thread's `open` (which passes that thread's id and key on), starts itself again
+without them before it connects, so it's the user's. A lookup that can't say (it
+fails, takes over 6 seconds, finds nobody holding the socket, or finds a holder
+`ps` doesn't list) closes the connection with 4503 before any request runs, the
+owner token's and a key's alike, on every system (Daybreak finding 175): an
+unplaced owner token used to count as the owner. A client may connect again.
+A Mac looks with
 `lsof` at its fixed path and `/bin/ps`; Linux reads `/proc/net/tcp`, each
 process's descriptors and `/proc/<pid>/stat`, so needs no `lsof` or `ps`; Windows
 asks the helper. The server

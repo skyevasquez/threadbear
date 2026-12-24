@@ -422,6 +422,9 @@ fn main() {
     // goes on gets a pasteboard of its own, before the platform reads it
     // (scripted.rs).
     scripted::guard();
+    // Opened by a thread: started again as nobody's but the user's, before it
+    // connects or passes its environment on (app_update.rs).
+    app_update::drop_thread_identity();
     // A build staged while the app last ran, put in place and the new app
     // opened once this one's gone: before anything else (app_update.rs).
     // Not the new copy of a handover: the old one put it in place already,

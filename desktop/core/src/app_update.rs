@@ -33,6 +33,24 @@ pub struct BuildInfo {
     pub web_runtime: Option<String>,
 }
 
+/// The variables that say which thread a process belongs to: the runner
+/// reads them from whatever connects to it (runner/src/peer.ts,
+/// `MARK_NAMES`) and gives it that thread's limits.
+const THREAD_IDENTITY: [&str; 4] = [
+    "THREADBEAR_THREAD_ID",
+    "THREADBARE_THREAD_ID",
+    "THREADBEAR_THREAD_KEY",
+    "THREADBARE_THREAD_KEY",
+];
+
+/// Those this app was opened with, going by `is_set`.
+pub fn inherited_identity(is_set: impl Fn(&str) -> bool) -> Vec<&'static str> {
+    THREAD_IDENTITY
+        .into_iter()
+        .filter(|name| is_set(name))
+        .collect()
+}
+
 impl BuildInfo {
     pub fn path_in(bundle: &Path) -> PathBuf {
         bundle.join("Contents").join("Resources").join("build.json")
@@ -852,6 +870,33 @@ pub fn voice_type_busy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_thread_identity_the_app_was_opened_with_is_found_whole() {
+        let has = |set: &'static [&'static str]| move |name: &str| set.contains(&name);
+        // Opened from the Dock, or with settings of its own only.
+        assert!(inherited_identity(has(&[])).is_empty());
+        assert!(inherited_identity(has(&["THREADBEAR_HOME", "THREADBEAR_SENTRY"])).is_empty());
+        // Opened by a thread, whose CLI has both names of its id.
+        assert_eq!(
+            inherited_identity(has(&[
+                "THREADBEAR_HOME",
+                "THREADBEAR_THREAD_KEY",
+                "THREADBEAR_THREAD_ID",
+                "THREADBARE_THREAD_ID",
+            ])),
+            [
+                "THREADBEAR_THREAD_ID",
+                "THREADBARE_THREAD_ID",
+                "THREADBEAR_THREAD_KEY"
+            ]
+        );
+        // Either half alone is enough for the runner to place it.
+        assert_eq!(
+            inherited_identity(has(&["THREADBARE_THREAD_KEY"])),
+            ["THREADBARE_THREAD_KEY"]
+        );
+    }
 
     #[test]
     fn voice_type_mid_dictation_holds_a_restart_only_while_it_lives() {

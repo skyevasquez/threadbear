@@ -353,6 +353,39 @@ pub(crate) fn apply_staged_at_launch() -> bool {
     }
 }
 
+/// The installed app opened from inside a thread (an agent's `open`, which on
+/// a Mac passes its own environment on) starts itself again in place without
+/// the thread's id and key. The runner reads the environment of whatever
+/// connects (docs/protocol/connection.md, "Who's really calling"), so it took
+/// the app for that thread, and refused the user's own click on a memory rule
+/// (24 Dec 2026). Taking them out of this process isn't enough: `ps` goes on
+/// showing what it was started with. Returns if there's nothing to drop, or
+/// it couldn't. An app run straight from a thread's shell stays that thread's
+/// whatever it drops: the runner goes by its parents first.
+pub(crate) fn drop_thread_identity() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        let names = rules::inherited_identity(|name| std::env::var_os(name).is_some());
+        if names.is_empty() || !installed::launch().installed {
+            return;
+        }
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let mut again = Command::new(exe);
+        again.args(std::env::args_os().skip(1));
+        for name in names {
+            again.env_remove(name);
+        }
+        // Only comes back if it failed.
+        let e = again.exec();
+        note(&format!(
+            "couldn't start again without the thread's id: {e}"
+        ));
+    }
+}
+
 /// What the installed app was built from, in hello's `build`, so the runner
 /// can tell a thread waiting for the app to restart when it's back on a new
 /// one (docs/protocol/updates.md, "App restarts"). Any other launch sends none.
