@@ -2,11 +2,11 @@
 // network, WebRTC included (no browser enforces CSP `webrtc 'block'`, so the
 // frame guard in convex/artifactPage.ts does it). Needs playwright-core and its
 // browsers, which the repo doesn't install: point THREADBEAR_PLAYWRIGHT_CORE at
-// a playwright-core folder (or have it resolvable, browsers included) to run it;
+// a playwright-core folder (or have it resolvable, with its browsers) to run it;
 // skipped otherwise.
 import assert from 'node:assert/strict';
 import dgram from 'node:dgram';
-import { existsSync } from 'node:fs';
+import fs from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { test } from 'node:test';
@@ -27,9 +27,9 @@ async function playwright(): Promise<Record<string, Engine> | null> {
   const dir = process.env.THREADBEAR_PLAYWRIGHT_CORE;
   try {
     const found = (await import(dir ? pathToFileURL(`${dir}/index.mjs`).href : 'playwright-core')) as Record<string, Engine>;
-    // One that merely resolves (a node_modules in a parent folder, say) may have no
-    // browsers. One named on purpose still runs, and fails if they're missing.
-    if (!dir && !['chromium', 'webkit', 'firefox'].every((e) => existsSync(found[e]!.executablePath()))) return null;
+    // One that only happens to resolve (a node_modules in a folder above) may have
+    // no browsers. One named on purpose still runs, and fails without them.
+    if (!dir && !['chromium', 'webkit', 'firefox'].every((name) => fs.existsSync(found[name]!.executablePath()))) return null;
     return found;
   } catch {
     return null;
